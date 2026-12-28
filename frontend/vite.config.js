@@ -2,13 +2,38 @@ import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { readFileSync } from 'node:fs'
 
+export function validHost(host) {
+  if (typeof host !== 'string' || !host || host.length > 253) return false
+  const labels = host.split('.')
+  if (labels.length === 4 && labels.every(label => /^\d+$/.test(label))) {
+    return labels.every(label => Number(label) <= 255 && String(Number(label)) === label)
+  }
+  if (/^[0-9.]+$/.test(host)) return false
+  return labels.every(label => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label))
+}
+
+function readBackendTarget() {
+  const configUrl = new URL('../backend/config/config.json', import.meta.url)
+  let runtimeConfig
+  try {
+    runtimeConfig = JSON.parse(readFileSync(configUrl, 'utf8').replace(/^\uFEFF/, ''))
+  } catch (error) {
+    throw new Error(`无法读取后端配置 ${configUrl.pathname}：${error.message}`, { cause: error })
+  }
+
+  const { host, port } = runtimeConfig
+  if (!validHost(host) || !Number.isInteger(port) || port < 1024 || port > 65535) {
+    throw new Error('backend/config/config.json 中的 host 或 port 无效')
+  }
+  return `http://${host}:${port}`
+}
+
 export default defineConfig(({ command }) => {
   const config = { plugins: [vue()] }
   if (command === 'serve') {
-    const source = readFileSync(new URL('../backend/config.py', import.meta.url), 'utf8')
-    const port = source.match(/^PORT[ \t]*=[ \t]*(\d+)[ \t]*(?:#.*)?$/m)?.[1]
-    if (!port) throw new Error('请在 backend/config.py 中使用 PORT = 数字 设置端口')
-    config.server = { proxy: { '/api': { target: `http://127.0.0.1:${port}`, changeOrigin: true } } }
+    config.server = {
+      proxy: { '/api': { target: readBackendTarget(), changeOrigin: true } },
+    }
   }
   return config
 })

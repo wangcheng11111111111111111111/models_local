@@ -1,15 +1,17 @@
 from llama_cpp import Llama, GGML_TYPE_Q8_0
 import time
-from config import CONTEXT_SIZE, MODEL_PATH, SYSTEM_PROMPT
+from config import config as app_config
 from chat_context import prepare_context, InferenceGate, cancel_chat_refinements
 
 
-def load_model():
-    print("正在加载模型...")
+def load_model(model_path=None, context_size=None):
+    model_path = model_path or app_config.MODEL_PATH
+    context_size = context_size or app_config.CONTEXT_SIZE
+    print(f"正在加载模型：{model_path}...")
     start = time.perf_counter()
 
     llm = Llama(
-        model_path=str(MODEL_PATH),
+        model_path=str(model_path),
 
         # GPU 加速
         n_gpu_layers=-1,
@@ -17,7 +19,7 @@ def load_model():
         flash_attn=True,
 
         # 上下文与批处理
-        n_ctx=CONTEXT_SIZE,
+        n_ctx=context_size,
         type_k=GGML_TYPE_Q8_0,
         type_v=GGML_TYPE_Q8_0,
         n_batch=512,
@@ -57,7 +59,7 @@ def chat():
     messages = [
         {
             "role": "system",
-            "content": SYSTEM_PROMPT
+            "content": app_config.SYSTEM_PROMPT
         }
     ]
 
@@ -80,7 +82,7 @@ def chat():
             messages = [
                 {
                     "role": "system",
-                    "content": SYSTEM_PROMPT
+                    "content": app_config.SYSTEM_PROMPT
                 }
             ]
             print("对话历史已清空")

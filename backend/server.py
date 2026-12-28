@@ -1,31 +1,73 @@
 """Local chat server, with an optional Vite dev server for frontend development."""
+import gc
 import hashlib
 import json
 import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from threading import Lock, Timer
+from pathlib import Path
+from threading import Lock, RLock, Timer
+from urllib.parse import parse_qs, urlsplit
 
-from config import (ALLOWED_HOSTS, BACKEND, DIST, FRONTEND_PORT, HOST, MODEL_PATH, PORT,
-                    SERVE_FRONTEND, SESSION_PATH, SYSTEM_PROMPT_PATH,
-                    env_flag, load_system_prompt)
+from llama_cpp import Llama
+
+from config import config as app_config
+from config.config import (ALLOWED_HOSTS, APP_ROOT, DIST, FRONTEND_PORT, HOST,
+                           MODEL_DIR, MODEL_FORMATS, MODEL_SUFFIXES, PORT,
+                           SERVE_FRONTEND, SESSION_PATH, SYSTEM_PROMPT_PATH,
+                           RuntimeConfigConflictError, env_flag, load_system_prompt,
+                           gguf_split_info, runtime_config_revision, save_runtime_config,
+                           validate_model_name)
+from gguf import InvalidGGUF, inspect_gguf
 from main import generate, load_model
 from chat_context import (prepare_context, ContextError, InferenceGate,
-                          cancel_chat_refinements, refresh_memory)
+                          cancel_all_refinements, cancel_chat_refinements,
+                          rebind_refinement_model, refresh_memory, token_counter)
 
 gate = InferenceGate()
 session_lock = Lock()
 prompt_lock = Lock()
-FRONTEND_DIR = BACKEND.parent / "frontend"
+model_upload_lock = Lock()
+active_model_uploads = {}
+model_state_lock = RLock()
+FRONTEND_DIR = APP_ROOT / "frontend"
 FRONTEND_START_TIMEOUT = 20
 SYSTEM_PROMPT_LIMIT = 256 * 1024
 SYSTEM_PROMPT_TOKEN_RESERVE = 4096
+MODEL_UPLOAD_CHUNK = 1024 * 1024
+MODEL_UPLOAD_DISK_RESERVE = 256 * 1024 * 1024
+
+
+def valid_upload_id(value):
+    return (isinstance(value, str) and 16 <= len(value) <= 80
+            and all(char.isascii() and (char.isalnum() or char == "-") for char in value))
+
+
+def split_model_parts(first_name):
+    split = gguf_split_info(first_name)
+    if split is None:
+        return None
+    prefix, _, count = split
+    parts = {}
+    for path in MODEL_DIR.iterdir():
+        if not path.is_file():
+            continue
+        try:
+            other = gguf_split_info(path.name)
+        except ValueError:
+            continue
+        if (other is not None and other[0].casefold() == prefix.casefold()
+                and other[2] == count):
+            parts[other[1]] = path
+    return parts
 
 
 class PromptConflictError(RuntimeError):
@@ -178,6 +220,107 @@ def get_system_prompt():
     return content
 
 
+def available_models(active_path=None):
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    active_name = Path(active_path).name.casefold() if active_path else None
+    models = []
+    split_groups = {}
+    for path in sorted(MODEL_DIR.iterdir(), key=lambda item: item.name.lower()):
+        try:
+            model_format = validate_model_name(path.name)
+        except ValueError:
+            continue
+        if not path.is_file():
+            continue
+        split = gguf_split_info(path.name)
+        if split is not None:
+            prefix, index, count = split
+            group = split_groups.setdefault((prefix.casefold(), count), {})
+            group[index] = path
+            continue
+        models.append({
+            "name": path.name,
+            "size": path.stat().st_size,
+            "active": path.name.casefold() == active_name,
+            "format": model_format,
+            "complete": True,
+            "parts": 1,
+            "uploaded_parts": [path.name],
+        })
+    for (_, count), parts in split_groups.items():
+        first = parts.get(1)
+        if first is None:
+            continue
+        complete = all(index in parts for index in range(1, count + 1))
+        models.append({
+            "name": first.name,
+            "size": sum(path.stat().st_size for path in parts.values()),
+            "active": first.name.casefold() == active_name,
+            "format": "GGUF",
+            "complete": complete,
+            "parts": count,
+            "uploaded_parts": [parts[index].name for index in sorted(parts)],
+        })
+    models.sort(key=lambda model: model["name"].lower())
+    return models
+
+
+def close_model(model):
+    close = getattr(model, "close", None)
+    if close is not None:
+        close()
+
+
+def load_chat_model(path, context_size):
+    """Load a model and reject files the chat/tokenizer layer cannot use."""
+    model = load_model(path, context_size)
+    try:
+        count = token_counter(model)
+    except Exception:
+        try:
+            close_model(model)
+        finally:
+            gc.collect()
+        raise
+    return model, count
+
+
+def restore_chat_model(old_model, old_path, old_context):
+    if old_model is None:
+        raise RuntimeError("切换前没有可恢复的原模型")
+    restored, restored_count = load_chat_model(old_path, old_context)
+    try:
+        rebind_refinement_model(old_model, restored, restored_count)
+    except Exception:
+        try:
+            close_model(restored)
+        finally:
+            gc.collect()
+        raise
+    return restored
+
+
+def probe_chat_model(path):
+    """Use llama.cpp's lightweight vocabulary mode to verify architecture/template."""
+    probe = None
+    try:
+        probe = Llama(
+            model_path=str(path),
+            vocab_only=True,
+            n_gpu_layers=0,
+            verbose=False,
+        )
+        if not probe.metadata.get("tokenizer.chat_template", "").strip():
+            raise ValueError("模型缺少可用的聊天模板")
+        token_counter(probe)
+    finally:
+        if probe is not None:
+            try:
+                close_model(probe)
+            except Exception:
+                pass
+
+
 def save_system_prompt(content, expected_revision=None):
     text = content.strip()
     with prompt_lock:
@@ -320,15 +463,19 @@ class Handler(SimpleHTTPRequestHandler):
             return self.handle_sessions()
         if self.path == "/api/system-prompt":
             return self.handle_system_prompt()
+        if self.path == "/api/settings":
+            return self.handle_settings()
         if self.path != "/api/model":
             return super().do_GET()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.event(name=MODEL_PATH.stem, context=self.server.model.n_ctx(),
-                   session=SESSION_PATH.relative_to(BACKEND.parent).as_posix()
-                   if SESSION_PATH.is_relative_to(BACKEND.parent) else SESSION_PATH.name)
+        with model_state_lock:
+            model = getattr(self.server, "model", None)
+            if model is None:
+                return self.send_json(503, error="模型不可用，请重启程序或恢复原模型。")
+            name = Path(self.server.model_path).stem
+            context = model.n_ctx()
+        session = (SESSION_PATH.relative_to(APP_ROOT).as_posix()
+                   if SESSION_PATH.is_relative_to(APP_ROOT) else SESSION_PATH.name)
+        return self.send_json(200, name=name, context=context, session=session)
 
     def handle_system_prompt(self):
         if self.headers.get("Host") not in ALLOWED_HOSTS:
@@ -343,6 +490,51 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.event(content=content, revision=revision)
+
+    def settings_payload(self):
+        runtime = dict(app_config.RUNTIME_CONFIG)
+        with model_state_lock:
+            model = getattr(self.server, "model", None)
+            active_model_path = getattr(self.server, "model_path", None)
+            if model is None:
+                active_context = 0
+                active_model = ""
+            else:
+                active_context = model.n_ctx()
+                active_model = Path(active_model_path).name
+            models = available_models(active_model_path)
+            if active_model:
+                active_entry = next((
+                    item for item in models
+                    if item["name"].casefold() == active_model.casefold()
+                ), None)
+                if active_entry is not None:
+                    active_model = active_entry["name"]
+        active_network = getattr(self.server, "active_network", {
+            "host": HOST, "port": PORT, "frontend_port": FRONTEND_PORT,
+        })
+        return {
+            "config": runtime,
+            "revision": runtime_config_revision(runtime),
+            "active_context": active_context,
+            "active_model": active_model,
+            "model_available": model is not None,
+            "models": models,
+            "model_extensions": list(MODEL_SUFFIXES),
+            "active_network": active_network,
+            "restart_required": (
+                runtime["context_size"] != active_context
+                or runtime["model"].casefold() != active_model.casefold()
+                or runtime["host"] != active_network["host"]
+                or runtime["port"] != active_network["port"]
+                or runtime["frontend_port"] != active_network["frontend_port"]
+            ),
+        }
+
+    def handle_settings(self):
+        if self.headers.get("Host") not in ALLOWED_HOSTS:
+            return self.send_error(403)
+        self.send_json(200, **self.settings_payload())
 
     def send_json(self, status, **payload):
         self.send_response(status)
@@ -365,8 +557,215 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.event(chats=chats if action in ("read", "import") else None)
 
+    def handle_model_upload_cancel(self):
+        if (self.headers.get("Host") not in ALLOWED_HOSTS
+                or self.headers.get_content_type() != "application/json"):
+            return self.send_json(403, error="拒绝取消上传请求。")
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            if not 0 < size <= 16384:
+                return self.send_json(400, error="取消上传请求大小无效。")
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise ValueError
+            upload_id = data.get("id")
+            if not valid_upload_id(upload_id):
+                return self.send_json(400, error="上传标识无效。")
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return self.send_json(400, error="取消上传请求格式无效。")
+        with model_upload_lock:
+            record = active_model_uploads.get(upload_id)
+            if record is not None:
+                record["cancel"] = True
+        return self.send_json(200, cancel_requested=record is not None)
+
+    def handle_model_upload(self, request):
+        if (self.headers.get("Host") not in ALLOWED_HOSTS
+                or self.headers.get_content_type() != "application/octet-stream"):
+            return self.send_json(403, error="拒绝模型上传请求。")
+
+        query = parse_qs(request.query, keep_blank_values=True)
+        names = query.get("filename", [])
+        extra_fields = set(query) - {"filename"}
+        if len(names) != 1 or extra_fields:
+            return self.send_json(400, error="上传请求必须且只能指定一个文件名。")
+        model_name = names[0]
+        try:
+            model_format = validate_model_name(model_name)
+        except ValueError as exc:
+            return self.send_json(400, error=str(exc))
+        split = gguf_split_info(model_name)
+
+        try:
+            size = int(self.headers["Content-Length"])
+        except (KeyError, ValueError):
+            return self.send_json(411, error="上传请求缺少有效的 Content-Length。")
+        if size < 8:
+            return self.send_json(400, error="模型文件不完整，无法识别格式。")
+        if app_config.MODEL_FORMATS.get(Path(model_name).suffix.lower()) != model_format:
+            return self.send_json(400, error="模型格式与配置不一致。")
+
+        try:
+            MODEL_DIR.mkdir(parents=True, exist_ok=True)
+            target = MODEL_DIR / model_name
+            if target.exists():
+                return self.send_json(
+                    409, code="model_exists",
+                    error="models 目录中已有同名模型，请先重命名文件后再上传。",
+                )
+            free_bytes = shutil.disk_usage(MODEL_DIR).free
+            if size + MODEL_UPLOAD_DISK_RESERVE > free_bytes:
+                available = max(0, free_bytes - MODEL_UPLOAD_DISK_RESERVE)
+                return self.send_json(
+                    507, code="insufficient_storage",
+                    error=(f"磁盘空间不足：需要 {size:,} 字节，扣除安全余量后"
+                           f"仅剩 {available:,} 字节可用。"),
+                )
+        except OSError as exc:
+            self.log_error("Model upload preparation: %s", exc)
+            return self.send_json(500, error="无法准备模型存储目录。")
+
+        upload_id = self.headers.get("X-Upload-Id", "")
+        if not valid_upload_id(upload_id):
+            return self.send_json(400, error="上传请求缺少有效的 X-Upload-Id。")
+        upload_record = {"cancel": False}
+        with model_upload_lock:
+            if upload_id in active_model_uploads:
+                return self.send_json(409, error="该上传任务已经在运行。")
+            active_model_uploads[upload_id] = upload_record
+
+        temp_path = None
+        try:
+            header = self.rfile.read(8)
+            if len(header) != 8:
+                return self.send_json(400, error="上传中断，未收到完整的模型文件头。")
+            if model_format == "GGUF":
+                magic = header[:4]
+                version = struct.unpack("<I", header[4:8])[0]
+                if magic != b"GGUF":
+                    return self.send_json(
+                        415, error="文件内容不是 GGUF 模型，仅修改扩展名不能改变格式。"
+                    )
+                if not 1 <= version <= 3:
+                    return self.send_json(
+                        415, error=f"暂不支持 GGUF v{version} 模型文件。"
+                    )
+
+            descriptor, temp_name = tempfile.mkstemp(
+                prefix=".upload-", suffix=".part", dir=MODEL_DIR
+            )
+            temp_path = Path(temp_name)
+            with os.fdopen(descriptor, "wb") as file:
+                file.write(header)
+                remaining = size - len(header)
+                while remaining:
+                    with model_upload_lock:
+                        canceled = upload_record["cancel"]
+                    if canceled:
+                        return self.send_json(
+                            409, code="upload_canceled", error="上传已取消。"
+                        )
+                    chunk = self.rfile.read(min(MODEL_UPLOAD_CHUNK, remaining))
+                    if not chunk:
+                        return self.send_json(
+                            400, error="上传中断，临时文件已清理，请重新上传。"
+                        )
+                    file.write(chunk)
+                    remaining -= len(chunk)
+                file.flush()
+                os.fsync(file.fileno())
+
+            try:
+                gguf_info = inspect_gguf(temp_path)
+            except InvalidGGUF as exc:
+                return self.send_json(422, error=f"GGUF 校验失败：{exc}")
+            is_first_part = split is None or split[1] == 1
+            if is_first_part:
+                if not gguf_info.architecture:
+                    return self.send_json(
+                        422, error="GGUF 缺少 general.architecture，无法确认模型架构。"
+                    )
+                if not gguf_info.has_chat_template:
+                    return self.send_json(
+                        422,
+                        error="GGUF 缺少 tokenizer.chat_template，无法用于当前聊天后端。",
+                    )
+            elif gguf_info.architecture or gguf_info.has_chat_template:
+                # Metadata normally lives in the first shard only; non-first
+                # shards still need a valid tensor table and complete data.
+                pass
+            elif split[2] < 2:
+                return self.send_json(422, error="GGUF 分片信息无效。")
+
+            if split is None:
+                try:
+                    probe_chat_model(temp_path)
+                except Exception as exc:
+                    self.log_error("Model probe failed: %s", exc)
+                    return self.send_json(
+                        422, error="当前 llama.cpp 无法加载该模型的架构或词表。"
+                    )
+
+            committed = False
+            with model_upload_lock:
+                if upload_record["cancel"]:
+                    return self.send_json(
+                        409, code="upload_canceled", error="上传已取消。"
+                    )
+                if target.exists():
+                    return self.send_json(
+                        409, code="model_exists", error="上传期间出现了同名模型，请重试。"
+                    )
+                temp_path.replace(target)
+                temp_path = None
+                active_model_uploads.pop(upload_id, None)
+                committed = True
+
+            if committed and split is not None and split[2] > 1:
+                parts = split_model_parts(target.name)
+                if all(index in parts for index in range(1, split[2] + 1)):
+                    try:
+                        probe_chat_model(parts[1])
+                    except Exception as exc:
+                        self.log_error("Split model probe failed: %s", exc)
+                        try:
+                            target.unlink(missing_ok=True)
+                        except OSError as cleanup_exc:
+                            self.log_error("Split model rollback failed: %s", cleanup_exc)
+                        return self.send_json(
+                            422, error="当前 llama.cpp 无法加载该分片模型的架构或词表。"
+                        )
+            print(f"模型已上传：{model_name}（{size:,} 字节）", flush=True)
+            return self.send_json(
+                200, uploaded=model_name, **self.settings_payload()
+            )
+        except (ConnectionError, TimeoutError):
+            return None
+        except OSError as exc:
+            self.log_error("Model upload: %s", exc)
+            try:
+                return self.send_json(500, error="模型写入失败，请检查磁盘空间和目录权限。")
+            except ConnectionError:
+                return None
+        finally:
+            with model_upload_lock:
+                if active_model_uploads.get(upload_id) is upload_record:
+                    active_model_uploads.pop(upload_id, None)
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    self.log_error("Model upload cleanup: %s", exc)
+
     def do_POST(self):
-        if self.path not in ("/api/chat", "/api/sessions", "/api/system-prompt"):
+        request = urlsplit(self.path)
+        if request.path == "/api/models/upload/cancel":
+            return self.handle_model_upload_cancel()
+        if request.path == "/api/models/upload":
+            return self.handle_model_upload(request)
+        if request.query or request.path not in (
+                "/api/chat", "/api/sessions", "/api/system-prompt",
+                "/api/settings", "/api/models/switch"):
             return self.send_error(404)
         if self.headers.get_content_type() != "application/json" or self.headers.get("Host") not in ALLOWED_HOSTS:
             return self.send_error(403)
@@ -374,6 +773,9 @@ class Handler(SimpleHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", 0))
             request_limit = (SYSTEM_PROMPT_LIMIT + 4096
                              if self.path == "/api/system-prompt"
+                             else 64 * 1024 if self.path in (
+                                 "/api/settings", "/api/models/switch"
+                             )
                              else 32 * 1024 * 1024)
             if self.path == "/api/system-prompt":
                 # JSON escaping can expand quotes, newlines and control
@@ -386,6 +788,191 @@ class Handler(SimpleHTTPRequestHandler):
                     )
                 return self.send_error(413)
             data = json.loads(self.rfile.read(size))
+            if self.path == "/api/models/switch":
+                model_name = data.get("model")
+                expected_revision = data.get("revision")
+                try:
+                    validate_model_name(model_name)
+                except ValueError as exc:
+                    return self.send_json(400, error=str(exc))
+                if (expected_revision is not None
+                        and not isinstance(expected_revision, str)):
+                    raise ValueError
+                if app_config.MODEL_ENV_OVERRIDE:
+                    return self.send_json(
+                        400, error="已设置 LOCAL_CHAT_MODEL_PATH，不能从前端切换模型。"
+                    )
+                target = MODEL_DIR / model_name
+                if not target.is_file():
+                    return self.send_json(404, error="models 目录中找不到该模型文件。")
+                split = gguf_split_info(model_name)
+                if split is not None:
+                    if split[1] != 1:
+                        return self.send_json(
+                            400, error="分片 GGUF 模型必须选择编号为 00001 的首分片。"
+                        )
+                    if split[2] > 1:
+                        parts = split_model_parts(model_name)
+                        missing = [
+                            index for index in range(1, split[2] + 1)
+                            if index not in parts
+                        ]
+                        if missing:
+                            return self.send_json(
+                                409, code="model_incomplete",
+                                error=f"分片模型缺少 {len(missing)} 个分片，请上传完整分片集。",
+                            )
+                if not gate.acquire_foreground():
+                    return self.send_json(
+                        409, code="model_busy",
+                        error="模型正在生成或整理记忆，请稍后再切换。",
+                    )
+                try:
+                    with model_state_lock:
+                        old_model = getattr(self.server, "model", None)
+                        old_path = Path(self.server.model_path)
+                        old_context = old_model.n_ctx() if old_model is not None else 0
+                        if (old_model is not None
+                                and target.resolve() == old_path.resolve()):
+                            try:
+                                save_runtime_config(
+                                    {**app_config.RUNTIME_CONFIG, "model": model_name},
+                                    expected_revision,
+                                )
+                            except RuntimeConfigConflictError as exc:
+                                return self.send_json(
+                                    409, code="config_conflict",
+                                    error="config.json 已被修改，请重新加载。",
+                                    config=exc.values, revision=exc.revision,
+                                )
+                            return self.send_json(200, **self.settings_payload())
+
+                        if old_model is not None:
+                            try:
+                                close_model(old_model)
+                            except Exception as exc:
+                                self.log_error("Close old model failed: %s", exc)
+                                self.server.model = None
+                                cancel_all_refinements()
+                                return self.send_json(
+                                    500, code="model_unavailable",
+                                    error="无法释放当前模型，请重启程序。",
+                                )
+                            gc.collect()
+
+                        try:
+                            new_model, new_count = load_chat_model(
+                                target, app_config.CONTEXT_SIZE
+                            )
+                        except Exception as exc:
+                            self.log_error("Model switch failed: %s", exc)
+                            try:
+                                restored = restore_chat_model(
+                                    old_model, old_path, old_context
+                                )
+                            except Exception as restore_exc:
+                                self.log_error("Model restore failed: %s", restore_exc)
+                                self.server.model = None
+                                self.server.model_path = old_path
+                                cancel_all_refinements()
+                                return self.send_json(
+                                    500, code="model_unavailable",
+                                    error=("新模型无法加载，原模型恢复也失败；"
+                                           "请重启程序。"),
+                                )
+                            self.server.model = restored
+                            self.server.model_path = old_path
+                            return self.send_json(
+                                500, error=f"新模型不兼容或无法加载，已恢复原模型：{exc}"
+                            )
+
+                        try:
+                            save_runtime_config(
+                                {**app_config.RUNTIME_CONFIG, "model": model_name},
+                                expected_revision,
+                            )
+                        except RuntimeConfigConflictError as exc:
+                            try:
+                                close_model(new_model)
+                            except Exception as close_exc:
+                                self.log_error("Close rejected model failed: %s", close_exc)
+                            gc.collect()
+                            try:
+                                restored = restore_chat_model(
+                                    old_model, old_path, old_context
+                                )
+                            except Exception as restore_exc:
+                                self.log_error("Model restore failed: %s", restore_exc)
+                                self.server.model = None
+                                self.server.model_path = old_path
+                                cancel_all_refinements()
+                                return self.send_json(
+                                    500, code="model_unavailable",
+                                    error=("配置发生冲突，且原模型恢复失败；"
+                                           "请重启程序。"),
+                                )
+                            self.server.model = restored
+                            self.server.model_path = old_path
+                            return self.send_json(
+                                409, code="config_conflict",
+                                error=("config.json 已被修改，新模型未启用，"
+                                       "已恢复原模型，请重新加载。"),
+                                config=exc.values, revision=exc.revision,
+                            )
+                        except Exception as save_error:
+                            try:
+                                close_model(new_model)
+                            except Exception as close_exc:
+                                self.log_error("Close rejected model failed: %s", close_exc)
+                            gc.collect()
+                            try:
+                                restored = restore_chat_model(
+                                    old_model, old_path, old_context
+                                )
+                            except Exception as restore_exc:
+                                self.log_error("Model restore failed: %s", restore_exc)
+                                self.server.model = None
+                                self.server.model_path = old_path
+                                cancel_all_refinements()
+                                return self.send_json(
+                                    500, code="model_unavailable",
+                                    error=("模型配置保存失败，且原模型恢复失败；"
+                                           "请重启程序。"),
+                                )
+                            self.server.model = restored
+                            self.server.model_path = old_path
+                            return self.send_json(
+                                500, error=f"模型配置保存失败，已恢复原模型：{save_error}"
+                            )
+
+                        rebind_refinement_model(old_model, new_model, new_count)
+                        self.server.model = new_model
+                        self.server.model_path = target
+                        gc.collect()
+                        print(f"模型已切换：{target.name}", flush=True)
+                        return self.send_json(200, **self.settings_payload())
+                finally:
+                    gate.release_foreground()
+            if self.path == "/api/settings":
+                expected_revision = data.get("revision")
+                if (expected_revision is not None
+                        and not isinstance(expected_revision, str)):
+                    raise ValueError
+                values = {
+                    name: data.get(name)
+                    for name in app_config.CONFIG_FIELDS
+                }
+                try:
+                    save_runtime_config(values, expected_revision)
+                except RuntimeConfigConflictError as exc:
+                    return self.send_json(
+                        409, code="config_conflict",
+                        error="config.json 已被其他页面或外部编辑修改，请重新加载。",
+                        config=exc.values, revision=exc.revision,
+                    )
+                except ValueError as exc:
+                    return self.send_json(400, error=str(exc))
+                return self.send_json(200, **self.settings_payload())
             if self.path == "/api/system-prompt":
                 content = data["content"]
                 if not isinstance(content, str):
@@ -399,26 +986,27 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json(
                         413, error="系统提示词超过 256 KB 文件大小限制。"
                     )
-                model = getattr(self.server, "model", None)
-                if model is not None:
+                if getattr(self.server, "model", None) is not None:
                     if not gate.acquire_foreground():
                         return self.send_json(
                             409, code="model_busy",
                             error="模型正在生成，请稍后再保存。",
                         )
                     try:
-                        tokens = len(model.tokenize(
-                            normalized.encode("utf-8"), add_bos=False
-                        ))
+                        model = getattr(self.server, "model", None)
+                        if model is not None:
+                            tokens = len(model.tokenize(
+                                normalized.encode("utf-8"), add_bos=False
+                            ))
+                            max_tokens = max(
+                                0, model.n_ctx() - 32 - SYSTEM_PROMPT_TOKEN_RESERVE
+                            )
                     except Exception as exc:
                         self.log_error("System prompt tokenizer: %s", exc)
                         return self.send_json(500, error="无法校验系统提示词长度。")
                     finally:
                         gate.release_foreground()
-                    max_tokens = max(
-                        0, model.n_ctx() - 32 - SYSTEM_PROMPT_TOKEN_RESERVE
-                    )
-                    if tokens > max_tokens:
+                    if model is not None and tokens > max_tokens:
                         return self.send_json(
                             413,
                             error=(f"系统提示词约 {tokens} tokens，最多允许 "
@@ -504,7 +1092,11 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__ == "__main__":
     with LocalServer((HOST, PORT), Handler) as server:
         sessions()
-        server.model = load_model()
+        server.active_network = {
+            "host": HOST, "port": PORT, "frontend_port": FRONTEND_PORT,
+        }
+        server.model_path = app_config.MODEL_PATH
+        server.model, _ = load_chat_model(server.model_path, app_config.CONTEXT_SIZE)
         frontend = None
         if SERVE_FRONTEND:
             print(f"页面：http://{HOST}:{PORT}（由后端提供 dist）", flush=True)
@@ -521,4 +1113,8 @@ if __name__ == "__main__":
             pass
         finally:
             stop_frontend(frontend)
+            try:
+                server.model.close()
+            except Exception:
+                pass
 

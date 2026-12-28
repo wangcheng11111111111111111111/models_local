@@ -1,0 +1,9 @@
+{
+  "host": "127.0.0.1",
+  "port": 19357,
+  "frontend_port": 5173,
+  "context_size": 32768,
+  "summary_tokens": 768,
+  "memory_tokens": 2048,
+  "model": "Qwen3.5-9B-Q4_K_M.gguf"
+}

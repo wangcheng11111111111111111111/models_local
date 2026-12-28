@@ -55,6 +55,7 @@ h1{font-size:clamp(24px,2.3vw,34px);font-weight:600;margin:19px 0 33px;letter-sp
 .composer{border:1px solid var(--line);border-radius:23px;box-shadow:0 4px 20px #3728150d,0 1px 4px #37281509;padding:18px 16px 14px;flex-shrink:0}
 .composer:focus-within{border-color:#efa58d}
 textarea{resize:none;outline:none;width:100%;display:block;font-size:16px;padding:0 6px;line-height:1.65;min-height:58px;max-height:25vh}
+.composer textarea:disabled{opacity:.55;cursor:wait}
 textarea::placeholder{color:var(--muted)}
 .tools{justify-content:space-between;margin-top:10px;color:var(--soft);font-size:13px}
 .tools button:first-child{gap:6px;padding:6px}
@@ -75,17 +76,49 @@ article{margin-bottom:26px;font-size:16px;line-height:1.8;overflow-wrap:anywhere
 .prose table{border-collapse:collapse}
 th,td{padding:6px;border:1px solid var(--line)}
 dialog{width:min(400px,90vw);padding:26px}
-dialog.settings-dialog{width:min(640px,92vw)}
+dialog.settings-dialog{width:min(640px,92vw);max-height:92vh;overflow:auto}
 dialog::backdrop,.shade{background:#13121050}
 dialog strong{font-size:18px}
 dialog label{display:block;margin:24px 0}
 dialog output{float:right;color:var(--soft)}
 dialog input{width:100%;accent-color:var(--accent);margin:14px 0 0}
 dialog .prompt-field{margin-top:22px}
-dialog .prompt-field small{float:right;color:var(--muted);font-weight:400}
+dialog .section-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+dialog .section-heading small{color:var(--muted);font-size:12px;font-weight:400;text-align:right}
 dialog .prompt-field textarea{margin-top:10px;min-height:180px;max-height:42vh;padding:11px 13px;border:1px solid var(--line);border-radius:10px;background:var(--side);font-size:14px;line-height:1.6;resize:vertical}
 dialog .prompt-field textarea:focus{border-color:var(--accent);outline:2px solid var(--tint)}
-.dialog-tools{justify-content:flex-end!important;gap:10px!important;margin-top:24px}
+.config-title{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:24px;padding-top:22px;border-top:1px solid var(--line);font-weight:600}
+.config-title small{color:var(--muted);font-size:12px;font-weight:400;text-align:right}
+.config-warning{margin:12px 0 0;padding:9px 11px;border-radius:9px;background:var(--tint);color:var(--accent);font-size:13px}
+.section-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:10px}
+.section-actions button{padding:7px 12px;border:1px solid var(--line);background:var(--side);font-size:13px}
+.section-actions button:disabled{opacity:.45;cursor:not-allowed}
+.network-grid{display:grid;grid-template-columns:minmax(0,1fr) 130px 150px;gap:10px;margin-top:18px}
+.network-grid label{margin:0;color:var(--soft);font-size:13px}
+.network-grid input{width:100%;margin:8px 0 0;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--side);color:var(--fg);font:14px/1.4 "Segoe UI","Microsoft YaHei",sans-serif}
+.network-grid input:focus{border-color:var(--accent);outline:2px solid var(--tint)}
+.model-picker{margin-top:18px}
+.model-picker>span{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.model-picker small{color:var(--muted);font-size:12px;text-align:right}
+.model-picker>div{display:flex;gap:8px;margin-top:9px}
+.model-picker select{min-width:0;flex:1;padding:9px 11px;border:1px solid var(--line);border-radius:10px;background:var(--side);color:inherit;font:inherit}
+.model-picker select:focus{border-color:var(--accent);outline:2px solid var(--tint)}
+.model-picker button{padding:0 14px;background:var(--hover);white-space:nowrap}
+.model-picker select:disabled,.model-picker button:disabled{opacity:.55;cursor:not-allowed}
+.model-picker .model-upload{align-items:center;margin-top:10px}
+.model-upload small{flex:1;line-height:1.45}
+dialog .model-upload input[type=file]{display:none}
+.upload-button{display:flex!important;align-items:center;gap:6px;flex-shrink:0;margin:0!important;padding:7px 11px;border:1px solid var(--line);border-radius:9px;background:var(--side)!important;color:var(--soft);font-size:13px!important;cursor:pointer}
+.upload-button:hover{background:var(--hover)!important}
+.upload-button svg{width:17px;height:17px}
+.upload-button.disabled{opacity:.5;cursor:not-allowed}
+.upload-progress{align-items:center}
+.upload-progress progress{min-width:0;flex:1;height:6px;accent-color:var(--accent)}
+.upload-progress span{width:38px;color:var(--muted);font-size:12px;text-align:right}
+.model-picker .upload-progress button{padding:4px 9px;font-size:12px;background:transparent}
+.model-picker .upload-progress button:disabled{opacity:.5;cursor:wait}
+dialog input:disabled{opacity:.55;cursor:wait}
+.dialog-tools{justify-content:flex-end!important;gap:10px!important;margin-top:24px;flex-wrap:wrap}
 .dialog-tools button:disabled{opacity:.45;cursor:not-allowed}
 dialog .new{padding:6px 24px;height:36px}
 [role=alert]{position:fixed;bottom:50px;left:50%;transform:translateX(-50%);z-index:5}
@@ -98,6 +131,8 @@ dialog .new{padding:6px 24px;height:36px}
   .composer{padding:14px 12px 10px}
   h1{margin:14px 0 24px}
   .start{padding-bottom:4vh}
+  .network-grid{grid-template-columns:1fr 1fr}
+  .network-grid label:first-child{grid-column:1/-1}
 }
 @media(max-height:650px){
   .start{justify-content:safe center;padding:10px 0}

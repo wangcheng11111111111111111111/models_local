@@ -367,7 +367,7 @@ echo %ERRORLEVEL%
 python main.py
 ```
 
-输入一条短消息，收到回复后再追问一次，输入 `/exit` 结束。项目当前使用 `n_ctx=32768`（由 `config.py` 的 `CONTEXT_SIZE` 设置，K/V 缓存为 Q8_0）、`n_batch=512`、`n_ubatch=128`、`n_gpu_layers=-1`、`flash_attn=True`。这些是运行参数，通常调整后只需重启进程。若小上下文成功而常规配置显存不足，先用 `nvidia-smi` 检查其他模型进程、上下文与批量大小。
+输入一条短消息，收到回复后再追问一次，输入 `/exit` 结束。项目当前使用 `n_ctx=32768`（由 `../config/config.py` 的 `CONTEXT_SIZE` 设置，K/V 缓存为 Q8_0）、`n_batch=512`、`n_ubatch=128`、`n_gpu_layers=-1`、`flash_attn=True`。这些是运行参数，通常调整后只需重启进程。若小上下文成功而常规配置显存不足，先用 `nvidia-smi` 检查其他模型进程、上下文与批量大小。
 
 原会话中一次成功生成的记录为提示词处理约 20.28 tokens/s、生成约 8.37 tokens/s、总耗时约 31.16 秒、进程退出码 0。这组数字用于识别当时验证到了生成阶段，不能作为不同提示词和运行参数下的性能门槛。
 

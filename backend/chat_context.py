@@ -9,7 +9,7 @@ import time
 
 from llama_cpp.llama_chat_format import Jinja2ChatFormatter
 
-from config import MEMORY_TOKENS, SUMMARY_TOKENS
+from config import config as app_config
 
 CARD_PROMPT = """你是对话记忆整理器。把材料中的完整原始对话压缩成一张结构化记忆卡。
 只输出一个 JSON 对象，不要 Markdown 代码块、解释或额外文字。对象必须包含以下字段：
@@ -270,11 +270,11 @@ def _request(system_prompt, header, material):
 def _complete_card(llm, count, request, progress, cancel=None):
     if cancel is not None and cancel.is_set():
         raise RefinementCancelled
-    room = llm.n_ctx() - SUMMARY_TOKENS - 32
+    room = llm.n_ctx() - app_config.SUMMARY_TOKENS - 32
     if count(request) > room:
         raise ContextError("单张记忆卡的输入超出上下文窗口，请降低记忆卡长度后重试。")
     parts = []
-    stream = llm.create_chat_completion(messages=request, max_tokens=SUMMARY_TOKENS,
+    stream = llm.create_chat_completion(messages=request, max_tokens=app_config.SUMMARY_TOKENS,
                                         temperature=0.1, stream=True)
     try:
         for chunk in stream:
@@ -340,7 +340,7 @@ def _split_long_message(llm, count, history, index, progress, cancel=None):
     _check_cancelled(cancel)
     message = history[index]
     content_tokens = llm.tokenize(message["content"].encode(), add_bos=False)
-    room = llm.n_ctx() - SUMMARY_TOKENS - 32
+    room = llm.n_ctx() - app_config.SUMMARY_TOKENS - 32
     pieces = []
     offset = 0
     probe = "[长消息片段 9999/9999；仅整理这一片段，不要补全其他片段]\n"
@@ -400,7 +400,7 @@ def _message_units(history, start, end):
 
 def _archive_span(llm, count, history, start, end, progress, cancel=None, checkpoint=None):
     """Archive complete messages in [start, end), creating each card only once."""
-    room = llm.n_ctx() - SUMMARY_TOKENS - 32
+    room = llm.n_ctx() - app_config.SUMMARY_TOKENS - 32
 
     def fits(indices):
         material = _transcript(history, indices)
@@ -445,7 +445,8 @@ def _merge_index(cards):
 
 
 def _trim_cards(llm, count, history, system, cards, progress, cancel=None, checkpoint=None):
-    while cards and _memory_tokens(cards, count, system) > MEMORY_TOKENS and len(cards) > 1:
+    while (cards and _memory_tokens(cards, count, system) > app_config.MEMORY_TOKENS
+           and len(cards) > 1):
         _check_cancelled(cancel)
         index = _merge_index(cards)
         cards[index:index + 2] = [
@@ -455,7 +456,7 @@ def _trim_cards(llm, count, history, system, cards, progress, cancel=None, check
         ]
         if checkpoint is not None:
             checkpoint(copy.deepcopy(cards))
-    if cards and _memory_tokens(cards, count, system) > MEMORY_TOKENS:
+    if cards and _memory_tokens(cards, count, system) > app_config.MEMORY_TOKENS:
         raise ContextError("单张记忆卡仍超过 MEMORY_TOKENS，请调高该预算或降低 SUMMARY_TOKENS。")
     return cards
 
@@ -492,7 +493,7 @@ def _fallback_card(llm, count, history, first, last, system, existing):
 
     def fits(length):
         card["summary"] = _sample_text(raw, length) if length else "待后台整理。"
-        return _memory_tokens([*existing, card], count, system) <= MEMORY_TOKENS
+        return _memory_tokens([*existing, card], count, system) <= app_config.MEMORY_TOKENS
 
     low, high = 0, len(raw)
     while low < high:
@@ -561,7 +562,7 @@ def _publish_refinement(job, cards, cancel=None, final=False):
     _check_cancelled(cancel)
     job["revision"] = job.get("revision", 0) + 1
     within_budget = (
-        _memory_tokens(cards, job["count"], job["system"]) <= MEMORY_TOKENS
+        _memory_tokens(cards, job["count"], job["system"]) <= app_config.MEMORY_TOKENS
     )
     if final or within_budget:
         job["safe_cards"] = copy.deepcopy(cards)
@@ -814,6 +815,40 @@ def cancel_chat_refinements(chat_id):
                 _REFINEMENT_CACHE.pop(key, None)
 
 
+def cancel_all_refinements():
+    """Discard all refinement work when no usable chat model remains."""
+    active_gates = []
+    with _REFINEMENT_LOCK:
+        _REFINEMENT_CACHE.clear()
+        for key, job in list(_REFINEMENT_ACTIVE.items()):
+            job["cancel"].set()
+            if job.get("running"):
+                active_gates.append(job["gate"])
+                continue
+            job["history"] = []
+            job["cards"] = []
+            job["safe_cards"] = []
+            job["on_refined"] = None
+            _REFINEMENT_ACTIVE.pop(key, None)
+    for active_gate in dict.fromkeys(active_gates):
+        if active_gate is not None:
+            active_gate.cancel_background()
+    if active_gates:
+        with _REFINEMENT_LOCK:
+            _REFINEMENT_CACHE.clear()
+
+
+def rebind_refinement_model(old_model, new_model, new_count=None):
+    """Point queued background jobs at the newly loaded model instance."""
+    if new_count is None:
+        new_count = token_counter(new_model)
+    with _REFINEMENT_LOCK:
+        for job in _REFINEMENT_ACTIVE.values():
+            if not job["cancel"].is_set():
+                job["llm"] = new_model
+                job["count"] = new_count
+
+
 def refresh_memory(history, memory, chat_id=None):
     """Return the newest cached snapshot suitable for persisting with a chat."""
     covered, cards, checkpoint, revision, finalized = _load_memory_bundle(
@@ -998,7 +1033,7 @@ def prepare_context(llm, messages, limit, memory, progress, gate=None,
     # Keep complete recent turns verbatim. Reserve the full memory-card budget
     # plus enough slack so the next few replies do not trigger a merge every turn.
     if start < len(history) - 1 and used > minimum:
-        target = int((capacity - limit) * 0.75) - MEMORY_TOKENS - minimum
+        target = int((capacity - limit) * 0.75) - app_config.MEMORY_TOKENS - minimum
         cut = len(history) - 1
         for i in range(cut - 1, start - 1, -1):
             target -= len(llm.tokenize(history[i]["content"].encode(), add_bos=False)) + 8
