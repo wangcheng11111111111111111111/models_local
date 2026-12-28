@@ -35,8 +35,14 @@ async function sessions(action, data){
     body:JSON.stringify({action,data})
   } : {}
   const response=await fetch('/api/sessions',options)
-  if(!response.ok) throw Error('无法读写会话文件')
-  return (await response.json()).chats
+  const payload=await response.json().catch(()=>({}))
+  if(!response.ok){
+    const error=Error(payload.error || '无法读写会话文件')
+    error.status=response.status
+    error.code=payload.code
+    throw error
+  }
+  return action==='save'?payload:payload.chats
 }
 async function loadChats(){
   loadError.value=false
@@ -319,9 +325,12 @@ function splitModelInfo(name){
   if(!match) return null
   return {prefix:match[1],index:Number(match[2]),count:Number(match[3])}
 }
-function makeUploadId(){
+function makeLocalId(prefix){
   if(globalThis.crypto?.randomUUID) return crypto.randomUUID()
-  return `upload-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,14)}`
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,14)}`
+}
+function makeUploadId(){
+  return makeLocalId('upload')
 }
 let lastUploadedName=''
 function resetUploadQueue(){
@@ -600,8 +609,12 @@ async function remove(chat){
     await sessions('delete',{id:chat.id})
   } catch {
     deletingChatIds.value.delete(chat.id)
-    try { await sessions('save',chat) }
+    try {
+      chat._recreate=true
+      await sessions('save',chat)
+    }
     catch { notify('删除失败，对话也未能重新保存。') }
+    finally { delete chat._recreate }
     return notify('删除失败，请检查后端服务。')
   }
   deletingChatIds.value.delete(chat.id)
@@ -630,7 +643,7 @@ async function send(retry=false){
   const text=draft.value.trim()
   if(!ready.value || active.value || currentDeleting.value || (!retry&&!text)) return
   if(!current.value){
-    id.value=crypto.randomUUID()
+    id.value=makeLocalId('chat')
     chats.value.unshift({id:id.value,messages:[]})
   }
   const chat=current.value
@@ -652,9 +665,11 @@ async function send(retry=false){
   await nextTick()
   resize()
   scroll()
+  let sessionConflict=false
   try {
-    await sessions('save',{id:chat.id,memory:chat.memory,messages:[...list.slice(0,-1),
-      {...answer,error:'生成中断，可重新生成。'}]})
+    const saved=await sessions('save',{id:chat.id,_revision:chat._revision,memory:chat.memory,
+      messages:[...list.slice(0,-1),{...answer,error:'生成中断，可重新生成。'}]})
+    chat._revision=saved.revision
     const res=await fetch('/api/chat',{
       method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,
       body:JSON.stringify({id:chat.id,knowledge,messages,memory:chat.memory,temperature:prefs.value.temperature,limit:prefs.value.limit})
@@ -684,11 +699,23 @@ async function send(retry=false){
     }
     if(!answer.content) answer.error='模型没有返回内容，请重试。'
   } catch(e){
-    answer.error=controller.signal.aborted?'已停止生成':e instanceof TypeError?'无法连接本地模型，请检查服务。':e.message
+    if(e.status===409&&e.code==='session_conflict'){
+      sessionConflict=true
+      answer.error='该对话已在其他页面更新或删除，请刷新页面后继续。'
+    }else{
+      answer.error=controller.signal.aborted?'已停止生成':e instanceof TypeError?'无法连接本地模型，请检查服务。':e.message
+    }
   } finally {
-    if(!deletingChatIds.value.has(chat.id)&&!deletedChatIds.has(chat.id)){
-      try { await sessions('save',chat) }
-      catch { notify('对话未保存，请检查后端服务和文件权限。') }
+    if(!sessionConflict&&!deletingChatIds.value.has(chat.id)&&!deletedChatIds.has(chat.id)){
+      try {
+        const saved=await sessions('save',chat)
+        chat._revision=saved.revision
+      }catch(e){
+        if(e.status===409&&e.code==='session_conflict'){
+          answer.error='该对话已在其他页面更新或删除，当前回复尚未保存，请刷新页面。'
+          notify('对话在生成期间被其他页面更新或删除，请刷新后继续。')
+        }else notify('对话未保存，请检查后端服务和文件权限。')
+      }
     }
     active.value=null
     finishActiveRun?.()

@@ -12,6 +12,7 @@ import tempfile
 import time
 import webbrowser
 from contextlib import closing
+from http.client import HTTPConnection, HTTPException
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock, RLock, Timer
@@ -47,6 +48,19 @@ MODEL_UPLOAD_CHUNK = 1024 * 1024
 MODEL_UPLOAD_DISK_RESERVE = 256 * 1024 * 1024
 
 
+class SessionConflictError(RuntimeError):
+    def __init__(self, chat):
+        super().__init__("session was changed by another page")
+        self.chat = chat
+
+
+def system_prompt_token_budget(context_size):
+    """Leave room for a user message and reply even in a small context."""
+    capacity = max(0, context_size - 32)
+    reserve = min(SYSTEM_PROMPT_TOKEN_RESERVE, capacity // 2)
+    return max(0, capacity - reserve), reserve
+
+
 def valid_upload_id(value):
     return (isinstance(value, str) and 16 <= len(value) <= 80
             and all(char.isascii() and (char.isalnum() or char == "-") for char in value))
@@ -77,6 +91,20 @@ def port_open(port):
             return True
     except OSError:
         return False
+
+
+def frontend_ready(port=None):
+    port = FRONTEND_PORT if port is None else port
+    connection = HTTPConnection("localhost", port, timeout=0.75)
+    try:
+        connection.request("GET", "/")
+        response = connection.getresponse()
+        body = response.read(16384)
+        return response.status == 200 and b"<title>Local Chat" in body
+    except (OSError, TimeoutError, HTTPException):
+        return False
+    finally:
+        connection.close()
 
 
 def npm_command(npm, *args):
@@ -120,7 +148,10 @@ def stop_frontend(child):
 def start_frontend():
     url = f"http://localhost:{FRONTEND_PORT}"
     if port_open(FRONTEND_PORT):
-        print(f"前端已在运行：{url}", flush=True)
+        if frontend_ready():
+            print(f"前端已在运行：{url}", flush=True)
+        else:
+            print(f"前端端口 {FRONTEND_PORT} 已被其他程序占用", flush=True)
         return None
     npm = shutil.which("npm")
     if not npm:
@@ -150,7 +181,7 @@ def start_frontend():
     print(f"前端启动中：{url}", flush=True)
     deadline = time.monotonic() + FRONTEND_START_TIMEOUT
     while time.monotonic() < deadline:
-        if port_open(FRONTEND_PORT):
+        if port_open(FRONTEND_PORT) and frontend_ready():
             print(f"前端已就绪：{url}", flush=True)
             return child
         code = child.poll()
@@ -178,6 +209,12 @@ def valid_chat(chat):
             and isinstance(chat.get("messages"), list) and bool(chat["messages"])
             and all(isinstance(m, dict) and m.get("role") in ("user", "assistant")
                     and isinstance(m.get("content"), str) for m in chat["messages"]))
+
+
+def valid_session_revision(value):
+    return value is None or (
+        type(value) is int and 0 <= value <= 9223372036854775806
+    )
 
 
 def memory_history(chat):
@@ -215,12 +252,16 @@ def available_models(active_path=None):
     for (_, count), parts in split_groups.items():
         first = parts.get(1)
         if first is None:
-            continue
+            sample = next(iter(parts.values()))
+            prefix, _, _ = gguf_split_info(sample.name)
+            first_name = f"{prefix}-00001-of-{count:05d}.gguf"
+        else:
+            first_name = first.name
         complete = all(index in parts for index in range(1, count + 1))
         models.append({
-            "name": first.name,
+            "name": first_name,
             "size": sum(path.stat().st_size for path in parts.values()),
-            "active": first.name.casefold() == active_name,
+            "active": first is not None and first_name.casefold() == active_name,
             "format": "GGUF",
             "complete": complete,
             "parts": count,
@@ -334,6 +375,24 @@ def sessions(action="read", data=None):
             elif action == "save":
                 history = memory_history(data)
                 key = data["id"]
+                expected_revision = data.get("_revision")
+                if not valid_session_revision(expected_revision):
+                    raise ValueError("会话版本无效")
+                row = db.execute(
+                    "SELECT revision FROM sessions WHERE id=?", (key,)
+                ).fetchone()
+                current_revision = row[0] if row else 0
+                if (row is None and expected_revision is not None
+                        and data.get("_recreate") is not True):
+                    raise SessionConflictError(None)
+                if (row and expected_revision is not None
+                        and expected_revision != current_revision):
+                    conflict = store.read_chats(db, key)
+                    raise SessionConflictError(conflict[0] if conflict else None)
+                revision = (
+                    expected_revision + 1
+                    if expected_revision is not None else current_revision + 1
+                )
                 candidate = refresh_memory(history, data.get("memory"), key)
                 row = db.execute("SELECT snapshot FROM memory_cards WHERE session_id=?", (key,)).fetchone()
                 if row:
@@ -341,8 +400,9 @@ def sessions(action="read", data=None):
                     if memory_rank(prior) > memory_rank(candidate):
                         candidate = prior
                 data["memory"] = candidate
+                data["_revision"] = revision
                 pos = db.execute("SELECT coalesce(max(position),0)+1 FROM sessions").fetchone()[0]
-                store.save_chat(db, data, pos)
+                store.save_chat(db, data, pos, revision)
             chats = store.read_chats(db) if action in ("startup", "read", "import") else None
         try:
             if action == "save":
@@ -407,10 +467,10 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_error(403)
         if not SERVE_FRONTEND and not self.path.startswith("/api/"):
             if self.path == "/":
-                if not port_open(FRONTEND_PORT):
+                if not frontend_ready():
                     return self.send_error(
                         503, "Frontend unavailable",
-                        "前端开发服务器未运行，请查看后端终端输出并手动执行 npm run dev。")
+                        "Local Chat 前端未运行，或配置的端口已被其他程序占用。请查看后端终端输出并手动执行 npm run dev。")
                 self.send_response(302)
                 self.send_header("Location", f"http://localhost:{FRONTEND_PORT}")
                 self.end_headers()
@@ -506,6 +566,12 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_error(403)
         try:
             chats = sessions(action, data)
+        except SessionConflictError as exc:
+            return self.send_json(
+                409, code="session_conflict",
+                error="该对话已在其他页面更新或删除，请刷新后继续。",
+                chat=exc.chat,
+            )
         except (*memory_store.ERRORS, ValueError) as exc:
             self.log_error("Session storage: %s", exc)
             return self.send_error(500)
@@ -513,7 +579,10 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.event(chats=chats if action in ("read", "import") else None)
+        self.event(
+            chats=chats if action in ("read", "import") else None,
+            revision=data.get("_revision") if action == "save" else None,
+        )
 
     def handle_model_upload_cancel(self):
         if (self.headers.get("Host") not in ALLOWED_HOSTS
@@ -655,7 +724,7 @@ class Handler(SimpleHTTPRequestHandler):
             elif split[2] < 2:
                 return self.send_json(422, error="GGUF 分片信息无效。")
 
-            if split is None:
+            if split is None or split[2] == 1:
                 try:
                     probe_chat_model(temp_path)
                 except Exception as exc:
@@ -769,8 +838,10 @@ class Handler(SimpleHTTPRequestHandler):
                     )
                 return self.send_error(413)
             data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                return self.send_error(400)
             if self.path == "/api/knowledge":
-                if not isinstance(data, dict) or data.get("action") not in (
+                if data.get("action") not in (
                         "create","list","upload","rename","delete","preview","rename_doc","delete_doc"):
                     return self.send_error(400)
                 try:
@@ -789,8 +860,6 @@ class Handler(SimpleHTTPRequestHandler):
                     self.log_error("Knowledge: %s", exc)
                     return self.send_json(500, error="知识库操作失败，请检查本地模型和数据目录。")
             if self.path == "/api/notes":
-                if not isinstance(data, dict):
-                    return self.send_error(400)
                 scope = data["scope"]
                 try:
                     with session_lock:
@@ -1028,8 +1097,8 @@ class Handler(SimpleHTTPRequestHandler):
                             tokens = len(model.tokenize(
                                 normalized.encode("utf-8"), add_bos=False
                             ))
-                            max_tokens = max(
-                                0, model.n_ctx() - 32 - SYSTEM_PROMPT_TOKEN_RESERVE
+                            max_tokens, reserve = system_prompt_token_budget(
+                                model.n_ctx()
                             )
                     except Exception as exc:
                         self.log_error("System prompt tokenizer: %s", exc)
@@ -1041,7 +1110,7 @@ class Handler(SimpleHTTPRequestHandler):
                             413,
                             error=(f"系统提示词约 {tokens} tokens，最多允许 "
                                    f"{max_tokens} tokens；请至少预留 "
-                                   f"{SYSTEM_PROMPT_TOKEN_RESERVE} tokens "
+                                   f"{reserve} tokens "
                                    "给用户消息和模型回复。"),
                         )
                 try:
@@ -1065,7 +1134,8 @@ class Handler(SimpleHTTPRequestHandler):
                 payload = data["data"]
                 if action == "import" and isinstance(payload, list) and all(map(valid_chat, payload)):
                     return self.handle_sessions(action, payload)
-                if action == "save" and valid_chat(payload):
+                if (action == "save" and valid_chat(payload)
+                        and valid_session_revision(payload.get("_revision"))):
                     return self.handle_sessions(action, payload)
                 if action == "delete" and isinstance(payload["id"], str):
                     return self.handle_sessions(action, payload)

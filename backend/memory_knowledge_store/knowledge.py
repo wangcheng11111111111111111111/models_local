@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import io
+import logging
 import sqlite3
 import uuid
 from contextlib import closing
@@ -9,6 +10,8 @@ from threading import RLock
 
 from config import config
 from .memory_store import terms
+
+logger = logging.getLogger(__name__)
 
 
 class KnowledgeError(Exception):
@@ -106,19 +109,17 @@ class Knowledge:
                         raise KnowledgeError("请输入有效的 PDF 文件名。")
                     db.execute("UPDATE docs SET name=? WHERE id=?", (name.strip(),doc))
                 elif action == "delete_doc":
-                    self.remove_doc(db,base,doc)
+                    ids = self.remove_doc(db, base, doc, delete_vectors=False)
+                    db.commit()
+                    self.delete_vectors(base, ids)
                 elif action == "delete":
                     db.execute("DELETE FROM words WHERE base=?", (base,))
                     for table in ("chunks", "originals"):
                         db.execute(f"DELETE FROM {table} WHERE doc IN (SELECT id FROM docs WHERE base=?)", (base,))
                     db.execute("DELETE FROM docs WHERE base=?", (base,))
                     db.execute("DELETE FROM bases WHERE id=?", (base,))
-                    if self.vector_dir.exists() and self.vectors().collection_exists(base):
-                        client = self.vectors()
-                        # Qdrant Local 1.21 drops the reference without closing
-                        # SQLite first. Windows cannot unlink an open database.
-                        client._client.collections[base].close()
-                        client.delete_collection(base)
+                    db.commit()
+                    self.drop_vectors(base)
                     base = ""
                 elif action in ("upload", "replace"):
                     self.upload(db, base, data)
@@ -130,14 +131,35 @@ class Knowledge:
                         docs=[dict(r) for r in db.execute(
                             "SELECT id,base,name,pages,chunks FROM docs ORDER BY rowid DESC")])
 
-    def remove_doc(self, db, base, doc):
+    def delete_vectors(self, base, ids):
+        if not ids:
+            return
+        try:
+            self.vectors().delete(base, points_selector=ids)
+        except Exception as exc:
+            # Stale points are ignored because their SQL chunks are gone.
+            logger.warning("清理知识库向量失败 (%s)", type(exc).__name__)
+
+    def drop_vectors(self, base):
+        try:
+            if self.vector_dir.exists() and self.vectors().collection_exists(base):
+                client = self.vectors()
+                # Qdrant Local 1.21 drops the reference without closing
+                # SQLite first. Windows cannot unlink an open database.
+                client._client.collections[base].close()
+                client.delete_collection(base)
+        except Exception as exc:
+            logger.warning("清理知识库向量集合失败 (%s)", type(exc).__name__)
+
+    def remove_doc(self, db, base, doc, delete_vectors=True):
         ids = [r[0] for r in db.execute("SELECT id FROM chunks WHERE doc=?", (doc,))]
         db.execute("DELETE FROM words WHERE rowid IN (SELECT rowid FROM chunks WHERE doc=?)", (doc,))
         db.execute("DELETE FROM chunks WHERE doc=?", (doc,))
         db.execute("DELETE FROM originals WHERE doc=?", (doc,))
         db.execute("DELETE FROM docs WHERE id=? AND base=?", (doc,base))
-        if ids:
-            self.vectors().delete(base, points_selector=ids)
+        if delete_vectors:
+            self.delete_vectors(base, ids)
+        return ids
 
     def upload(self, db, base, data):
         from pypdf import PdfReader
@@ -186,6 +208,7 @@ class Knowledge:
         db.execute("INSERT INTO docs VALUES (?,?,?,?,?,?)",
                    (doc, base, name, digest, len(pdf.pages), len(rows)))
         db.execute("INSERT INTO originals VALUES (?,?)", (doc,raw))
+        old_ids = []
         try:
             for i in range(0, len(rows), 16):
                 batch = rows[i:i+16]
@@ -197,11 +220,17 @@ class Knowledge:
                     db.execute("INSERT INTO words(rowid,tokens,base) VALUES (?,?,?)",
                                (key, " ".join(terms(row[3])), base))
             if data["action"] == "replace":
-                self.remove_doc(db,base,data["doc"])
+                old_ids = self.remove_doc(db, base, data["doc"], delete_vectors=False)
             db.commit()
         except Exception:
-            client.delete(base, points_selector=[r[0] for r in rows])
+            try:
+                client.delete(base, points_selector=[r[0] for r in rows])
+            except Exception as exc:
+                logger.warning("回滚知识库向量失败 (%s)", type(exc).__name__)
             raise
+        # SQLite is authoritative. Delete old points only after its commit so
+        # a failed replacement can still roll back to the original index.
+        self.delete_vectors(base, old_ids)
 
     def search(self, db, base, query):
         if not db.execute("SELECT 1 FROM docs WHERE base=?", (base,)).fetchone():

@@ -48,7 +48,8 @@ class MemoryStore:
                     CREATE TABLE IF NOT EXISTS settings(
                         key TEXT PRIMARY KEY, value TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS sessions(
-                        id TEXT PRIMARY KEY, position INTEGER NOT NULL, extra TEXT NOT NULL);
+                        id TEXT PRIMARY KEY, position INTEGER NOT NULL, extra TEXT NOT NULL,
+                        revision INTEGER NOT NULL DEFAULT 0);
                     CREATE TABLE IF NOT EXISTS messages(
                         session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
                         pos INTEGER, role TEXT NOT NULL, content TEXT NOT NULL, extra TEXT NOT NULL,
@@ -79,6 +80,13 @@ class MemoryStore:
                     CREATE VIRTUAL TABLE IF NOT EXISTS lookup USING fts5(
                         chat UNINDEXED, pos UNINDEXED, offset UNINDEXED, words);
                 """)
+                columns = {
+                    row[1] for row in db.execute("PRAGMA table_info(sessions)")
+                }
+                if "revision" not in columns:
+                    db.execute(
+                        "ALTER TABLE sessions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"
+                    )
                 if not db.execute("SELECT 1 FROM settings WHERE key='system_prompt'").fetchone():
                     for path in config.LEGACY_PROMPTS:
                         if path.is_file() and (text := path.read_text("utf-8-sig").strip()):
@@ -113,11 +121,12 @@ class MemoryStore:
         where = "" if chat_id is None else " WHERE s.id=?"
         args = () if chat_id is None else (chat_id,)
         chats = {}
-        for key, extra, snapshot in db.execute("""
-                SELECT s.id,s.extra,c.snapshot FROM sessions s
+        for key, extra, snapshot, revision in db.execute("""
+                SELECT s.id,s.extra,c.snapshot,s.revision FROM sessions s
                 LEFT JOIN memory_cards c ON c.session_id=s.id
                 """ + where + " ORDER BY s.position DESC", args):
             chat = dict(json.loads(extra), id=key, messages=[])
+            chat["_revision"] = revision
             if snapshot is not None:
                 chat["memory"] = json.loads(snapshot)
             chats[key] = chat
@@ -134,14 +143,21 @@ class MemoryStore:
         db.execute("INSERT OR REPLACE INTO memory_cards VALUES(?,?)",
                    (key, json.dumps(memory, ensure_ascii=False)))
 
-    def save_chat(self, db, chat, position):
+    def save_chat(self, db, chat, position, revision=None):
         def extra(item, excluded):
             return json.dumps({k:v for k,v in item.items() if k not in excluded}, ensure_ascii=False)
 
         key = chat["id"]
-        db.execute("""INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET
-                      position=excluded.position, extra=excluded.extra""",
-                   (key, position, extra(chat, {"id","messages","memory"})))
+        if revision is None:
+            revision = 1
+        db.execute("""INSERT INTO sessions(id,position,extra,revision) VALUES(?,?,?,?)
+                      ON CONFLICT(id) DO UPDATE SET
+                      position=excluded.position, extra=excluded.extra,
+                      revision=excluded.revision""",
+                   (key, position, extra(chat, {
+                       "id", "messages", "memory", "_revision", "_recreate",
+                   }),
+                    revision))
         messages = chat["messages"]
         db.execute("DELETE FROM messages WHERE session_id=? AND pos>=?", (key,len(messages)))
         db.executemany("""INSERT INTO messages VALUES(?,?,?,?,?)
@@ -177,7 +193,15 @@ class MemoryStore:
                 raise ValueError(f"会话格式无效或 ID 重复，未迁移：{path}")
             self.import_chats(db, chats)
             saved = {c["id"]:c for c in self.read_chats(db)}
-            if any(saved.get(c["id"]) != c for c in chats):
+            saved_without_revision = {
+                key: {field: value for field, value in chat.items() if field != "_revision"}
+                for key, chat in saved.items()
+            }
+            expected = [
+                {field: value for field, value in chat.items() if field != "_revision"}
+                for chat in chats
+            ]
+            if any(saved_without_revision.get(c["id"]) != c for c in expected):
                 raise ValueError("旧会话与数据库记录冲突，迁移已回滚。")
             db.execute("INSERT INTO migrations VALUES('session.json')")
 
@@ -315,6 +339,22 @@ class MemoryStore:
                 if previous != name and exists(name):
                     raise ValueError("名称已存在，请编辑已有记忆或换个名称。")
             if action == "save":
+                if not scope:
+                    # Reusing the name of an expired automatic memory must
+                    # not attach its old versions to a new manual memory.
+                    stale = db.execute(
+                        "SELECT 1 FROM learned WHERE topic=? AND expires<=?",
+                        (name, time.time()),
+                    ).fetchone()
+                    manual = db.execute(
+                        "SELECT 1 FROM notes WHERE scope='' AND name=?",
+                        (name,),
+                    ).fetchone()
+                    if stale and not manual:
+                        db.execute(
+                            "DELETE FROM note_versions WHERE scope='' AND name=?",
+                            (name,),
+                        )
                 self.archive(db, scope, original or name, name, body)
                 if original and original != name:
                     db.execute("DELETE FROM notes WHERE scope=? AND name=?", (scope,original))

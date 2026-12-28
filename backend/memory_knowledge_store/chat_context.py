@@ -248,6 +248,13 @@ def _card_payload(card):
     }
 
 
+def _card_digest(card):
+    parts = [card.get("summary", "")]
+    for field in LIST_FIELDS:
+        parts.extend(card.get(field, []))
+    return "\n".join(part for part in parts if part)
+
+
 def _memory_messages(cards):
     if not cards:
         return []
@@ -268,6 +275,48 @@ def _memory_tokens(cards, count, system):
 def _request(system_prompt, header, material):
     return [{"role": "system", "content": system_prompt},
             {"role": "user", "content": header + material}]
+
+
+def _fitted_merge_material(llm, count, earlier, later, room):
+    """Fit a lossless-as-possible card digest pair into a merge prompt."""
+    full = json.dumps(
+        {"earlier": _card_payload(earlier), "later": _card_payload(later)},
+        ensure_ascii=False, separators=(",", ":"),
+    )
+    if count(_request(MERGE_PROMPT, MERGE_INPUT_HEADER, full)) <= room:
+        return full
+
+    earlier_text = _card_digest(earlier)
+    later_text = _card_digest(later)
+    total = len(earlier_text) + len(later_text)
+
+    def material(budget):
+        earlier_length = (
+            budget * len(earlier_text) // total if total else 0
+        )
+        later_length = budget - earlier_length
+        payload = {
+            "earlier": {"summary": earlier_text[:earlier_length]},
+            "later": {"summary": later_text[:later_length]},
+        }
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    def fits(budget):
+        return count(_request(
+            MERGE_PROMPT, MERGE_INPUT_HEADER, material(budget)
+        )) <= room
+
+    if fits(total):
+        return material(total)
+    low, high, best = 1, total - 1, None
+    while low <= high:
+        middle = (low + high) // 2
+        if fits(middle):
+            best = middle
+            low = middle + 1
+        else:
+            high = middle - 1
+    return material(best) if best is not None else None
 
 
 def _complete_card(llm, count, request, progress, cancel=None):
@@ -319,6 +368,46 @@ def _new_card(history, first, last, fields, level=0, pending=False):
     return card
 
 
+def _shrink_card(llm, count, history, system, card):
+    """Deterministically collapse an oversized card into its safe text budget."""
+    if _memory_tokens([card], count, system) <= app_config.MEMORY_TOKENS:
+        return card
+    text = _card_digest(card)
+    minimal = "已压缩的记忆卡。"
+
+    def candidate(length):
+        if length <= 0:
+            summary = minimal
+        else:
+            summary = text[:length] + ("…" if length < len(text) else "")
+        fields = _empty_card()
+        fields["summary"] = summary
+        return _new_card(
+            history, card["from"], card["to"], fields,
+            level=card.get("level", 0), pending=card.get("pending", False),
+        )
+
+    def fits(length):
+        return (_memory_tokens([candidate(length)], count, system)
+                <= app_config.MEMORY_TOKENS)
+
+    low, high, best = 1, len(text), None
+    while low <= high:
+        middle = (low + high) // 2
+        if fits(middle):
+            best = middle
+            low = middle + 1
+        else:
+            high = middle - 1
+    if best is not None:
+        compressed = candidate(best)
+        if _memory_tokens([compressed], count, system) <= app_config.MEMORY_TOKENS:
+            return compressed
+    if fits(0):
+        return candidate(0)
+    raise ContextError("MEMORY_TOKENS 太小，连一张最小记忆卡也无法容纳，请调高该预算。")
+
+
 def _summarize_indices(llm, count, history, indices, progress, cancel=None):
     _check_cancelled(cancel)
     progress()
@@ -331,10 +420,16 @@ def _summarize_indices(llm, count, history, indices, progress, cancel=None):
 def _merge_cards(llm, count, history, earlier, later, progress, cancel=None):
     _check_cancelled(cancel)
     progress()
-    material = json.dumps({"earlier": _card_payload(earlier), "later": _card_payload(later)},
-                          ensure_ascii=False, separators=(",", ":"))
-    request = _request(MERGE_PROMPT, MERGE_INPUT_HEADER, material)
-    fields = _complete_card(llm, count, request, progress, cancel)
+    room = llm.n_ctx() - app_config.SUMMARY_TOKENS - 32
+    material = _fitted_merge_material(llm, count, earlier, later, room)
+    if material is None:
+        fields = _empty_card()
+        fields["summary"] = "；".join(
+            text for text in (_card_digest(earlier), _card_digest(later)) if text
+        )
+    else:
+        request = _request(MERGE_PROMPT, MERGE_INPUT_HEADER, material)
+        fields = _complete_card(llm, count, request, progress, cancel)
     return _new_card(history, earlier["from"], later["to"], fields,
                      level=max(earlier.get("level", 0), later.get("level", 0)) + 1)
 
@@ -460,7 +555,7 @@ def _trim_cards(llm, count, history, system, cards, progress, cancel=None, check
         if checkpoint is not None:
             checkpoint(copy.deepcopy(cards))
     if cards and _memory_tokens(cards, count, system) > app_config.MEMORY_TOKENS:
-        raise ContextError("单张记忆卡仍超过 MEMORY_TOKENS，请调高该预算或降低 SUMMARY_TOKENS。")
+        cards[0] = _shrink_card(llm, count, history, system, cards[0])
     return cards
 
 

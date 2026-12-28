@@ -7,6 +7,7 @@ export function validHost(host) {
   const labels = host.split('.')
   if (labels.length === 4 && labels.every(label => /^\d+$/.test(label))) {
     return labels.every(label => Number(label) <= 255 && String(Number(label)) === label)
+      && labels.some(label => Number(label) !== 0)
   }
   if (/^[0-9.]+$/.test(host)) return false
   return labels.every(label => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label))
