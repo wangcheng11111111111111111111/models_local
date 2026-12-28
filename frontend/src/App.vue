@@ -53,14 +53,38 @@ function save(){
   } catch { notify('浏览器无法保存设置，请检查可用空间。') }
 }
 const mobile=matchMedia('(max-width: 760px)')
-const sidebar=ref(!mobile.matches)
-mobile.onchange=()=>sidebar.value=!mobile.matches
+function savedSidebar(){
+  try { return localStorage.getItem('local-sidebar-open')==='1' }
+  catch { return false }
+}
+function saveSidebar(value){
+  if(mobile.matches) return
+  try { localStorage.setItem('local-sidebar-open',value?'1':'0') }
+  catch {}
+}
+const sidebar=ref(false)
+if(!mobile.matches) sidebar.value=savedSidebar()
+function setSidebar(value){
+  sidebar.value=value
+  saveSidebar(value)
+}
+mobile.onchange=()=>sidebar.value=mobile.matches?false:savedSidebar()
 const model=ref(null), info=ref(false), settings=ref(), search=ref(false), query=ref('')
 const id=ref(null), draft=ref(''), input=ref(), feed=ref(), copied=ref(null)
 const current=computed(()=>chats.value.find(c=>c.id===id.value))
 const filtered=computed(()=>chats.value.filter(c=>c.messages.some(m=>m.content.toLowerCase().includes(query.value.trim().toLowerCase()))))
 const active=ref(null)
 const phase=ref('')
+const systemPrompt=ref('')
+const promptDirty=ref(false)
+const promptSaving=ref(false)
+const promptStatus=ref('')
+const promptRevision=ref('')
+const promptConflict=ref(false)
+const PROMPT_DRAFT_KEY='local-system-prompt-draft'
+const promptBytes=computed(()=>new TextEncoder().encode(systemPrompt.value).length)
+const promptTooLarge=computed(()=>promptBytes.value>262144)
+const promptHint=computed(()=>promptStatus.value || `${promptBytes.value.toLocaleString()} / 262,144 字节`)
 let controller
 async function status(){
   try {
@@ -68,7 +92,128 @@ async function status(){
     model.value=await response.json()
   } catch { model.value=null }
 }
-onMounted(()=>{loadChats(); status(); setInterval(status,30000)})
+async function loadPrompt(){
+  return loadPromptForce(false)
+}
+async function loadPromptForce(force){
+  if(promptDirty.value && !force){
+    promptStatus.value='存在未保存修改'
+    return
+  }
+  const previousDirty=promptDirty.value
+  const previousConflict=promptConflict.value
+  if(force){
+    promptDirty.value=false
+    promptConflict.value=false
+  }
+  if(!force){
+    try {
+      const raw=localStorage.getItem(PROMPT_DRAFT_KEY)
+      if(raw!==null){
+        let draft
+        try { draft=JSON.parse(raw) }
+        catch { draft={content:raw,revision:''} }
+        systemPrompt.value=draft.content ?? ''
+        promptRevision.value=draft.revision || ''
+        promptDirty.value=true
+        promptStatus.value='已恢复未保存草稿'
+        return
+      }
+    } catch {}
+  }
+  promptStatus.value=''
+  try {
+    const response=await fetch('/api/system-prompt')
+    if(!response.ok) throw Error()
+    const data=await response.json()
+    systemPrompt.value=data.content
+    promptRevision.value=data.revision || ''
+    promptDirty.value=false
+    promptConflict.value=false
+    try { localStorage.removeItem(PROMPT_DRAFT_KEY) }
+    catch {}
+  } catch {
+    if(force){
+      promptDirty.value=previousDirty
+      promptConflict.value=previousConflict
+    }
+    promptStatus.value='读取失败'
+  }
+}
+function storePromptDraft(){
+  try {
+    localStorage.setItem(PROMPT_DRAFT_KEY,JSON.stringify({
+      content:systemPrompt.value,revision:promptRevision.value
+    }))
+  } catch {}
+}
+function markPromptDirty(){
+  promptDirty.value=true
+  promptStatus.value=promptTooLarge.value?'超过 256 KB 限制':'未保存'
+  storePromptDraft()
+}
+async function savePrompt(){
+  if(promptSaving.value) return false
+  if(!promptDirty.value) return true
+  if(promptTooLarge.value){
+    promptStatus.value='超过 256 KB 限制，无法保存'
+    return false
+  }
+  const sent=systemPrompt.value
+  const sentRevision=promptRevision.value
+  promptSaving.value=true
+  promptStatus.value='正在保存…'
+  try {
+    const response=await fetch('/api/system-prompt',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({content:sent,revision:sentRevision || undefined})
+    })
+    const data=await response.json().catch(()=>({}))
+    if(response.status===409 && data.code==='prompt_conflict'){
+      promptConflict.value=true
+      promptDirty.value=true
+      promptStatus.value=data.error || '文件已被修改，请重新加载。'
+      return false
+    }
+    if(!response.ok) throw Error(data.error || '保存失败，请检查后端服务。')
+    promptRevision.value=data.revision || sentRevision
+    promptConflict.value=false
+    if(systemPrompt.value===sent){
+      systemPrompt.value=data.content
+      promptDirty.value=false
+      promptStatus.value='已保存'
+      try { localStorage.removeItem(PROMPT_DRAFT_KEY) }
+      catch {}
+      notify('系统提示词已保存，下一条消息生效。')
+    }else{
+      promptDirty.value=true
+      promptStatus.value='先前内容已保存，当前修改尚未保存'
+      storePromptDraft()
+      notify('已保存先前内容，当前修改尚未保存。')
+    }
+    return true
+  } catch(e){
+    promptStatus.value=e.message || '保存失败，请检查后端服务。'
+    return false
+  } finally {
+    promptSaving.value=false
+  }
+}
+async function finishSettings(){
+  if(promptSaving.value) return
+  if(await savePrompt()) settings.value.close()
+}
+function closeSettings(){
+  settings.value.close()
+}
+function onSettingsClose(){
+  save()
+}
+async function openSettings(){
+  settings.value.showModal()
+  await loadPrompt()
+}
+onMounted(()=>{loadChats(); status(); loadPrompt(); setInterval(status,30000)})
 function scroll(){
   if(feed.value) feed.value.scrollTop=feed.value.scrollHeight
 }
@@ -77,7 +222,7 @@ async function selectChat(value=null){
   draft.value=''
   query.value=''
   search.value=false
-  if(mobile.matches) sidebar.value=false
+  if(mobile.matches) setSidebar(false)
   await nextTick()
   scroll()
   resize()
@@ -175,15 +320,26 @@ async function send(retry=false){
 
 <template>
 <div class="shell" :class="{dark:prefs.dark}" @click="info=false" @keydown.esc="info=false">
-  <div v-if="sidebar" class="shade" @click="sidebar=false"></div>
-  <aside v-if="sidebar">
+  <div v-if="sidebar && mobile.matches" class="shade" @click="setSidebar(false)"></div>
+  <aside v-if="sidebar || !mobile.matches" :class="{collapsed:!sidebar && !mobile.matches}">
     <div class="brand">
-      <svg width="30" height="30" viewBox="-18 -18 36 36" aria-hidden="true">
-        <rect v-for="n in 12" :key="n" :transform="'rotate('+n*30+')'" x="-2" y="-17" width="4.3" height="13" rx="2" fill="var(--accent)"/>
-      </svg>Local Chat
-      <button title="收起侧栏" @click="sidebar=false"><PhSidebarSimple/></button>
+      <button v-if="!sidebar && !mobile.matches" class="rail-logo" title="展开侧栏" @click="setSidebar(true)">
+        <svg width="30" height="30" viewBox="-18 -18 36 36" aria-hidden="true">
+          <rect v-for="n in 12" :key="n" :transform="'rotate('+n*30+')'" x="-2" y="-17" width="4.3" height="13" rx="2" fill="var(--accent)"/>
+        </svg>
+      </button>
+      <template v-else>
+        <svg width="30" height="30" viewBox="-18 -18 36 36" aria-hidden="true">
+          <rect v-for="n in 12" :key="n" :transform="'rotate('+n*30+')'" x="-2" y="-17" width="4.3" height="13" rx="2" fill="var(--accent)"/>
+        </svg>
+        <span class="brand-name">Local Chat</span>
+        <button title="收起侧栏" @click="setSidebar(false)"><PhSidebarSimple/></button>
+      </template>
     </div>
-    <button class="new" @click="selectChat()"><PhPlus weight="bold"/>新建对话</button>
+    <button class="new" title="新建对话" @click="selectChat()"><PhPlus weight="bold"/><span class="side-label">新建对话</span></button>
+    <button v-if="!sidebar && !mobile.matches" class="rail-action" title="查看历史对话" @click="setSidebar(true)">
+      <PhClockCounterClockwise/>
+    </button>
     <div class="history">
       <span>历史对话</span>
       <button :title="search?'关闭搜索':'搜索对话'" @click="search=!search;query=''"><PhX v-if="search"/><PhMagnifyingGlass v-else/></button>
@@ -196,11 +352,11 @@ async function send(retry=false){
       </div>
       <div v-if="!filtered.length" class="empty"><PhClockCounterClockwise/>{{query?'未找到相关对话':'暂无历史对话'}}</div>
     </nav>
-    <button class="settings" @click="settings.showModal()"><PhGearSix/>设置</button>
+    <button class="settings" title="设置" @click="openSettings"><PhGearSix/><span class="side-label">设置</span></button>
   </aside>
   <main>
     <header>
-      <button v-if="!sidebar" title="展开侧栏" @click="sidebar=true"><PhSidebarSimple/></button>
+      <button v-if="!sidebar" title="展开侧栏" @click="setSidebar(true)"><PhSidebarSimple/></button>
       <button class="model" @click.stop="info=!info;status()">{{model?.name.split('-Q4')[0] || '本地模型'}} <PhCaretDown/></button>
       <span class="status" :class="{online:model}">{{model?'本地运行':'未连接'}}</span>
       <button class="theme" title="切换明暗主题" @click="prefs.dark=!prefs.dark;save()"><PhSun v-if="prefs.dark"/><PhMoon v-else/></button>
@@ -239,7 +395,7 @@ async function send(retry=false){
         <button v-if="loadError" class="error" @click="loadChats">无法读取会话，请检查后端后点击重试</button>
         <textarea ref="input" rows="2" v-model="draft" @keydown="key" @input="resize" placeholder="输入消息，开始对话…" aria-label="输入消息"></textarea>
         <div class="tools">
-          <button @click="settings.showModal()"><PhSlidersHorizontal/>生成参数</button>
+          <button @click="openSettings"><PhSlidersHorizontal/>设置</button>
           <button class="send" v-if="active" title="停止生成" @click="controller.abort()"><PhStop weight="fill"/></button>
           <button class="send" v-else title="发送" :disabled="!ready || !draft.trim()" @click="send()"><PhArrowUp weight="bold"/></button>
         </div>
@@ -247,13 +403,23 @@ async function send(retry=false){
     </div>
     <footer>内容由 AI 生成，请仔细甄别</footer>
   </main>
-  <dialog ref="settings" @close="save()">
-    <strong>生成参数<button title="关闭" @click="settings.close()"><PhX/></button></strong>
+  <dialog ref="settings" class="settings-dialog" @close="onSettingsClose">
+    <strong>设置<button title="关闭" @click="closeSettings"><PhX/></button></strong>
+    <label class="prompt-field">系统提示词
+      <small>{{promptHint}}</small>
+      <textarea v-model="systemPrompt" spellcheck="false"
+        @input="markPromptDirty"
+        placeholder="留空则不发送系统提示词"></textarea>
+    </label>
     <label>温度 <output>{{prefs.temperature}}</output><input type="range" min="0" max="2" step="0.1" v-model.number="prefs.temperature"></label>
     <label>最大输出长度 <output>{{prefs.limit}} tokens</output><input type="range" min="128" max="4096" step="128" v-model.number="prefs.limit"></label>
-    <div class="tools">
+    <div class="tools dialog-tools">
+      <button v-if="promptConflict" @click="loadPromptForce(true)">重新加载</button>
+      <button @click="savePrompt" :disabled="!promptDirty || promptSaving || promptTooLarge">
+        {{promptSaving ? '正在保存…' : '保存提示词'}}
+      </button>
       <button @click="prefs.temperature=0.7;prefs.limit=2048">恢复默认</button>
-      <button class="new" @click="settings.close()">完成</button>
+      <button class="new" @click="finishSettings" :disabled="promptSaving">完成</button>
     </div>
   </dialog>
   <div v-if="notice" role="alert">{{notice}}</div>

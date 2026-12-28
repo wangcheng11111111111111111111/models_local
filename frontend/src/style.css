@@ -10,12 +10,15 @@ button{cursor:pointer;justify-content:center;padding:7px;border-radius:9px;trans
 button:hover,.row:hover,.selected{background:var(--hover)}
 button svg,.empty svg,strong svg,small svg{width:20px;height:20px;flex-shrink:0}
 aside,main,.workspace{display:flex;flex-direction:column;min-height:0}
-aside{width:252px;background:var(--side);border-right:1px solid var(--line);padding:0 16px 12px;flex-shrink:0}
+aside{width:252px;background:var(--side);border-right:1px solid var(--line);padding:0 16px 12px;flex-shrink:0;transition:width .18s ease,padding .18s ease}
 .brand{height:78px;font-size:20px;font-weight:650;letter-spacing:-.6px;padding-left:6px}
 .brand button,.theme,dialog strong button{margin-left:auto;color:var(--soft)}
 .brand button svg,.theme svg,header>button:first-child svg{width:22px;height:22px}
+.brand .rail-logo{margin-left:0;color:inherit;padding:7px;border-radius:12px}
+.brand .rail-logo svg{width:30px;height:30px}
 .new{background:var(--accent);color:white;height:42px;font-weight:500;font-size:15px;border-radius:12px}
 .new:hover,.send:enabled:hover{background:#da5b37}
+.rail-action{width:42px;height:42px;padding:0;margin-top:10px;color:var(--soft);border-radius:11px}
 .history{justify-content:space-between;color:var(--muted);margin:25px 0 8px 10px;font-size:13px}
 .history svg,.row svg,.actions svg{width:17px;height:17px}
 .search{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:9px;margin-bottom:8px;background:var(--bg)}
@@ -27,6 +30,12 @@ nav,.feed{flex:1;overflow:auto;scrollbar-width:thin}
 .row span{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 .row button:last-child{color:var(--muted)}
 .settings{justify-content:flex-start;border-top:1px solid var(--line);border-radius:0;padding:18px 9px 8px;gap:12px}
+aside.collapsed{width:64px;padding:0 10px 12px;align-items:center}
+aside.collapsed .brand{width:100%;padding:0;justify-content:center}
+aside.collapsed .brand-name,aside.collapsed .side-label,aside.collapsed .history,aside.collapsed nav,aside.collapsed .search{display:none}
+aside.collapsed .new{width:42px;height:42px;padding:0;margin-top:2px}
+aside.collapsed .new svg{width:21px;height:21px}
+aside.collapsed .settings{width:42px;height:42px;margin-top:auto;padding:0;border-top:0;border-radius:11px}
 main{flex:1;min-width:0}
 header{height:76px;padding:0 28px;position:relative;flex-shrink:0}
 .model{font-size:17px;font-weight:600;gap:8px}
@@ -66,11 +75,18 @@ article{margin-bottom:26px;font-size:16px;line-height:1.8;overflow-wrap:anywhere
 .prose table{border-collapse:collapse}
 th,td{padding:6px;border:1px solid var(--line)}
 dialog{width:min(400px,90vw);padding:26px}
+dialog.settings-dialog{width:min(640px,92vw)}
 dialog::backdrop,.shade{background:#13121050}
 dialog strong{font-size:18px}
 dialog label{display:block;margin:24px 0}
 dialog output{float:right;color:var(--soft)}
 dialog input{width:100%;accent-color:var(--accent);margin:14px 0 0}
+dialog .prompt-field{margin-top:22px}
+dialog .prompt-field small{float:right;color:var(--muted);font-weight:400}
+dialog .prompt-field textarea{margin-top:10px;min-height:180px;max-height:42vh;padding:11px 13px;border:1px solid var(--line);border-radius:10px;background:var(--side);font-size:14px;line-height:1.6;resize:vertical}
+dialog .prompt-field textarea:focus{border-color:var(--accent);outline:2px solid var(--tint)}
+.dialog-tools{justify-content:flex-end!important;gap:10px!important;margin-top:24px}
+.dialog-tools button:disabled{opacity:.45;cursor:not-allowed}
 dialog .new{padding:6px 24px;height:36px}
 [role=alert]{position:fixed;bottom:50px;left:50%;transform:translateX(-50%);z-index:5}
 @media(max-width:760px){

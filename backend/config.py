@@ -1,7 +1,10 @@
+import os
 from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parent
-MODEL_PATH = BACKEND / "models/Qwen3.5-9B-Q4_K_M.gguf"
+MODEL_PATH = Path(os.environ.get(
+    "LOCAL_CHAT_MODEL_PATH", str(BACKEND / "models/Qwen3.5-9B-Q4_K_M.gguf")
+))
 SESSION_PATH = BACKEND / "memory/session.json"
 DIST = BACKEND.parent / "frontend/dist"
 
@@ -10,8 +13,15 @@ CONTEXT_SIZE = 32768
 SUMMARY_TOKENS = 768
 MEMORY_TOKENS = 2048
 
+def env_flag(name, default=False):
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 # 是否由后端提供 frontend/dist 页面。关掉后只提供 /api，并自动拉起 Vite 开发服务器
-SERVE_FRONTEND = False
+SERVE_FRONTEND = env_flag("LOCAL_CHAT_SERVE_FRONTEND")
 
 # SERVE_FRONTEND 为 False 时自动启动并跳转的前端开发地址
 FRONTEND_PORT = 5173

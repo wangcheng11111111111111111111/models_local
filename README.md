@@ -22,6 +22,7 @@
 
 - Enter 发送，Shift + Enter 换行。点击方形按钮停止输出。
 - 设置可修改温度和最大输出长度，下一次生成时生效。
+- 设置中的“系统提示词”会直接读取并保存到 `backend/memory/system_prompt.txt`，保存后下一条消息立即使用新提示词，不需要重启服务；留空保存表示不发送系统提示词。
 - 同时只处理一个推理请求。默认上下文窗口为 32,768 tokens，K/V 缓存使用 Q8_0。显存不足时可在 backend/config.py 将 CONTEXT_SIZE 调低到 16384 或 8192 后重启。
 - 网页和命令行都会按模型聊天模板计算输入长度，为回复预留空间。放不下时保留尽量多的近期完整原文，并把较早的完整消息段整理成结构化记忆卡。每张卡分别记录摘要、事实、偏好、承诺、约束、未解决事项和不宜改写的短原文；新段只生成新卡，不重写已有卡。历史记忆总预算由 MEMORY_TOKENS 控制，默认 2048；超过预算时优先合并相邻的同层旧卡。单张卡的生成上限由 SUMMARY_TOKENS 控制，默认 768。模型生成的卡片仍可能遗漏细节；单条消息过长时仍需拆分。
 - 第一次超出窗口时不会等待模型整理历史：程序先立即生成一张不调用模型的抽取式临时卡，让本轮回答马上开始；回答释放推理锁后，后台任务再把临时卡细化成正式结构卡。下一次请求会校验前缀并自动命中细化结果，替换会话里保存的临时卡。后台任务只在没有前台生成时运行；如果新消息遇到正在流式生成的后台卡，会通知后台取消，后台在下一个 token 边界关闭生成器并释放推理锁，前台随即接管。未写完的半张卡不会保存，原临时卡仍然有效，并会在本轮回答结束后重新排队。服务重启后，尚未细化的临时卡也会在下一次请求时重新进入后台整理队列。
@@ -51,3 +52,25 @@ npm run dev
 `SERVE_FRONTEND=True` 时，`start-chat.cmd` 每次启动都会重新构建前端，因此双击启动不会看到旧页面。
 
 [桌面预览](docs/desktop.png) · [移动端预览](docs/mobile.png)
+
+## Windows 便携打包
+
+在已配置好 Python 环境、npm 和 CUDA Toolkit 的 Windows 构建机上执行：
+
+```powershell
+.\pack-windows.ps1
+```
+
+脚本会重新构建前端，并在 `release\LocalChat-Windows-x64` 生成完整便携目录。默认使用 `models_cu132` 环境和 CUDA 13.2；路径不同时可通过 `-PythonEnv`、`-CudaBin` 指定：
+
+```powershell
+.\pack-windows.ps1 -PythonEnv "D:\envs\models" -CudaBin "C:\CUDA\v13.2\bin\x64"
+```
+
+生成结果包含独立 Python 运行时、`llama_cpp`、CUDA 运行库、静态前端、后端源码、GGUF 模型和 `start-chat.cmd`。目标电脑不需要安装 Python、Node.js、Visual Studio 或 CUDA Toolkit，但 NVIDIA 版本仍需要兼容 CUDA 13 的显卡和驱动。打包不会复制当前用户的 `session.json` 或系统提示词；首次运行会在包内重新创建空的 `backend\memory\system_prompt.txt` 和 `session.json`。
+
+可通过环境变量覆盖运行时配置：
+
+- `LOCAL_CHAT_MODEL_PATH`：使用其他位置的 GGUF 模型。
+- `LOCAL_CHAT_SERVE_FRONTEND=1`：由后端直接提供 `frontend/dist`，不启动 Vite。
+- `LOCAL_CHAT_OPEN_BROWSER=1`：服务就绪后自动打开浏览器。

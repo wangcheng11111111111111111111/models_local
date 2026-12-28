@@ -1,4 +1,5 @@
 """Local chat server, with an optional Vite dev server for frontend development."""
+import hashlib
 import json
 import os
 import shutil
@@ -7,19 +8,31 @@ import socket
 import subprocess
 import sys
 import time
+import webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-from threading import Lock
+from threading import Lock, Timer
 
 from config import (ALLOWED_HOSTS, BACKEND, DIST, FRONTEND_PORT, HOST, MODEL_PATH, PORT,
-                    SERVE_FRONTEND, SESSION_PATH, SYSTEM_PROMPT)
+                    SERVE_FRONTEND, SESSION_PATH, SYSTEM_PROMPT_PATH,
+                    env_flag, load_system_prompt)
 from main import generate, load_model
 from chat_context import (prepare_context, ContextError, InferenceGate,
                           cancel_chat_refinements, refresh_memory)
 
 gate = InferenceGate()
 session_lock = Lock()
+prompt_lock = Lock()
 FRONTEND_DIR = BACKEND.parent / "frontend"
 FRONTEND_START_TIMEOUT = 20
+SYSTEM_PROMPT_LIMIT = 256 * 1024
+SYSTEM_PROMPT_TOKEN_RESERVE = 4096
+
+
+class PromptConflictError(RuntimeError):
+    def __init__(self, content, revision):
+        super().__init__("system prompt was changed")
+        self.content = content
+        self.revision = revision
 
 
 def port_open(port):
@@ -150,6 +163,39 @@ def write_sessions(chats):
     temp.replace(SESSION_PATH)
 
 
+def prompt_revision(content):
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def get_system_prompt_state():
+    with prompt_lock:
+        content = load_system_prompt(SYSTEM_PROMPT_PATH)
+        return content, prompt_revision(content)
+
+
+def get_system_prompt():
+    content, _ = get_system_prompt_state()
+    return content
+
+
+def save_system_prompt(content, expected_revision=None):
+    text = content.strip()
+    with prompt_lock:
+        current = load_system_prompt(SYSTEM_PROMPT_PATH)
+        current_revision = prompt_revision(current)
+        if (expected_revision is not None
+                and expected_revision != current_revision):
+            raise PromptConflictError(current, current_revision)
+        SYSTEM_PROMPT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        temp = SYSTEM_PROMPT_PATH.with_name(SYSTEM_PROMPT_PATH.name + ".tmp")
+        with temp.open("w", encoding="utf-8", newline="\n") as file:
+            file.write(text + ("\n" if text else ""))
+            file.flush()
+            os.fsync(file.fileno())
+        temp.replace(SYSTEM_PROMPT_PATH)
+    return text, prompt_revision(text)
+
+
 def memory_rank(memory):
     if not isinstance(memory, dict) or type(memory.get("count")) is not int:
         return -1, 0
@@ -272,6 +318,8 @@ class Handler(SimpleHTTPRequestHandler):
                                    "SERVE_FRONTEND 已关闭，请打开前端开发服务器地址。")
         if self.path == "/api/sessions":
             return self.handle_sessions()
+        if self.path == "/api/system-prompt":
+            return self.handle_system_prompt()
         if self.path != "/api/model":
             return super().do_GET()
         self.send_response(200)
@@ -281,6 +329,27 @@ class Handler(SimpleHTTPRequestHandler):
         self.event(name=MODEL_PATH.stem, context=self.server.model.n_ctx(),
                    session=SESSION_PATH.relative_to(BACKEND.parent).as_posix()
                    if SESSION_PATH.is_relative_to(BACKEND.parent) else SESSION_PATH.name)
+
+    def handle_system_prompt(self):
+        if self.headers.get("Host") not in ALLOWED_HOSTS:
+            return self.send_error(403)
+        try:
+            content, revision = get_system_prompt_state()
+        except OSError as exc:
+            self.log_error("System prompt: %s", exc)
+            return self.send_error(500)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.event(content=content, revision=revision)
+
+    def send_json(self, status, **payload):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.event(**payload)
 
     def handle_sessions(self, action="read", data=None):
         if self.headers.get("Host") not in ALLOWED_HOSTS:
@@ -297,15 +366,82 @@ class Handler(SimpleHTTPRequestHandler):
         self.event(chats=chats if action in ("read", "import") else None)
 
     def do_POST(self):
-        if self.path not in ("/api/chat", "/api/sessions"):
+        if self.path not in ("/api/chat", "/api/sessions", "/api/system-prompt"):
             return self.send_error(404)
         if self.headers.get_content_type() != "application/json" or self.headers.get("Host") not in ALLOWED_HOSTS:
             return self.send_error(403)
         try:
             size = int(self.headers.get("Content-Length", 0))
-            if not 0 < size <= 32 * 1024 * 1024:
+            request_limit = (SYSTEM_PROMPT_LIMIT + 4096
+                             if self.path == "/api/system-prompt"
+                             else 32 * 1024 * 1024)
+            if self.path == "/api/system-prompt":
+                # JSON escaping can expand quotes, newlines and control
+                # characters. Leave twice the content budget plus overhead.
+                request_limit = SYSTEM_PROMPT_LIMIT * 2 + 8192
+            if not 0 < size <= request_limit:
+                if self.path == "/api/system-prompt":
+                    return self.send_json(
+                        413, error="系统提示词请求体过大，无法解析。"
+                    )
                 return self.send_error(413)
             data = json.loads(self.rfile.read(size))
+            if self.path == "/api/system-prompt":
+                content = data["content"]
+                if not isinstance(content, str):
+                    raise ValueError
+                expected_revision = data.get("revision")
+                if (expected_revision is not None
+                        and not isinstance(expected_revision, str)):
+                    raise ValueError
+                normalized = content.strip()
+                if len(normalized.encode("utf-8")) > SYSTEM_PROMPT_LIMIT:
+                    return self.send_json(
+                        413, error="系统提示词超过 256 KB 文件大小限制。"
+                    )
+                model = getattr(self.server, "model", None)
+                if model is not None:
+                    if not gate.acquire_foreground():
+                        return self.send_json(
+                            409, code="model_busy",
+                            error="模型正在生成，请稍后再保存。",
+                        )
+                    try:
+                        tokens = len(model.tokenize(
+                            normalized.encode("utf-8"), add_bos=False
+                        ))
+                    except Exception as exc:
+                        self.log_error("System prompt tokenizer: %s", exc)
+                        return self.send_json(500, error="无法校验系统提示词长度。")
+                    finally:
+                        gate.release_foreground()
+                    max_tokens = max(
+                        0, model.n_ctx() - 32 - SYSTEM_PROMPT_TOKEN_RESERVE
+                    )
+                    if tokens > max_tokens:
+                        return self.send_json(
+                            413,
+                            error=(f"系统提示词约 {tokens} tokens，最多允许 "
+                                   f"{max_tokens} tokens；请至少预留 "
+                                   f"{SYSTEM_PROMPT_TOKEN_RESERVE} tokens "
+                                   "给用户消息和模型回复。"),
+                        )
+                try:
+                    saved, revision = save_system_prompt(
+                        normalized, expected_revision
+                    )
+                except PromptConflictError as exc:
+                    return self.send_json(
+                        409,
+                        code="prompt_conflict",
+                        error=("提示词文件已被其他页面或外部编辑器修改，"
+                               "请重新加载后再保存。"),
+                        content=exc.content,
+                        revision=exc.revision,
+                    )
+                return self.send_json(
+                    200, content=saved, revision=revision
+                )
             if self.path == "/api/sessions":
                 action = data["action"]
                 payload = data["data"]
@@ -326,11 +462,14 @@ class Handler(SimpleHTTPRequestHandler):
             if not (0 <= temperature <= 2 and 1 <= limit <= 4096 and
                     isinstance(history, list) and history and history[-1]["role"] == "user"):
                 raise ValueError
-            messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+            messages = [{"role": "system", "content": get_system_prompt()}]
             for item in history:
                 if item["role"] not in ("user", "assistant") or not isinstance(item["content"], str):
                     raise ValueError
                 messages.append({"role": item["role"], "content": item["content"]})
+        except OSError as exc:
+            self.log_error("System prompt: %s", exc)
+            return self.send_error(500)
         except (KeyError, ValueError, TypeError, OverflowError):
             return self.send_error(400)
         if not gate.acquire_foreground():
@@ -372,6 +511,10 @@ if __name__ == "__main__":
         else:
             print(f"接口：http://{HOST}:{PORT}/api（页面跳转到 http://localhost:{FRONTEND_PORT}）", flush=True)
             frontend = start_frontend()
+        if env_flag("LOCAL_CHAT_OPEN_BROWSER"):
+            url = (f"http://{HOST}:{PORT}" if SERVE_FRONTEND
+                   else f"http://localhost:{FRONTEND_PORT}")
+            Timer(0.5, lambda: webbrowser.open(url)).start()
         try:
             server.serve_forever()
         except KeyboardInterrupt:
