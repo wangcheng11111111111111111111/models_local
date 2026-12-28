@@ -403,6 +403,8 @@ class Handler(SimpleHTTPRequestHandler):
         sys.stderr.flush()
 
     def do_GET(self):
+        if self.path.startswith("/api/") and self.headers.get("Host") not in ALLOWED_HOSTS:
+            return self.send_error(403)
         if not SERVE_FRONTEND and not self.path.startswith("/api/"):
             if self.path == "/":
                 if not port_open(FRONTEND_PORT):

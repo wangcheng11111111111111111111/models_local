@@ -20,7 +20,7 @@ Qdrant Local 按库保存向量，SQLite 保存原文片段和 FTS5 索引，两
 
 [Hugging Face — Qwen3.5-9B-GGUF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/tree/main?utm_source=chatgpt.com)
 
-放到"backend\models\Qwen3.5-9B-Q4_K_M.gguf"
+放到"backend\models\LLM\Qwen3.5-9B-Q4_K_M.gguf"
 
 3、在「设置 → 对话」中编辑系统提示词，保存后下一条消息生效。
 
@@ -30,7 +30,7 @@ Qdrant Local 按库保存向量，SQLite 保存原文片段和 FTS5 索引，两
 
 4、如果模型运行加载不成功可以参考"backend\wheels\llama-cpp-python CUDA 13.2 源码编译.md"，需要重新编译本机对应的环境，我没有找到我对应的llama_cpp_python这个是我重新编译出来的。（文档里有我本机相关的编译配置）
 
-5、可以在网页设置中直接上传其他 GGUF 模型，也可以把文件放入 `backend\models`（便携版放入 `models\`）后选择并热切换。上传完成前会校验 GGUF 结构、元数据、聊天模板、量化类型、对齐方式和每个张量的完整数据范围，并用 llama.cpp 的轻量词表模式确认当前运行库可以加载该架构。分片模型可一次选择全部分片自动依次上传；只有全部分片齐全后才允许切换。支持不同模型架构和量化版本，但文件必须真正能被当前 llama.cpp 加载，`.safetensors`、`.bin` 等格式不能只改扩展名后使用。
+5、可以在网页设置中直接上传其他 GGUF 模型，也可以把文件放入 `backend\models\LLM`（便携版放入 `models\`）后选择并热切换。上传完成前会校验 GGUF 结构、元数据、聊天模板、量化类型、对齐方式和每个张量的完整数据范围，并用 llama.cpp 的轻量词表模式确认当前运行库可以加载该架构。分片模型可一次选择全部分片自动依次上传；只有全部分片齐全后才允许切换。支持不同模型架构和量化版本，但文件必须真正能被当前 llama.cpp 加载，`.safetensors`、`.bin` 等格式不能只改扩展名后使用。
 
 
 

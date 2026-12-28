@@ -302,16 +302,17 @@ class MemoryStore:
         if action == "save" and not 1 <= len(body) <= 400:
             raise ValueError
         with self.lock, closing(self.connect()) as db, db:
-            if action == "save" and original is not None:
-                if not isinstance(original, str):
+            if action == "save":
+                if original is not None and not isinstance(original, str):
                     raise ValueError
+                previous = "" if original is None else original
                 def exists(key):
                     return db.execute("SELECT 1 FROM notes WHERE scope=? AND name=?", (scope,key)).fetchone() or (
                         not scope and db.execute("SELECT 1 FROM learned WHERE topic=? AND expires>?",
                                                  (key,time.time())).fetchone())
-                if original and not exists(original):
+                if previous and not exists(previous):
                     raise ValueError("该记忆已失效，请刷新。")
-                if original != name and exists(name):
+                if previous != name and exists(name):
                     raise ValueError("名称已存在，请编辑已有记忆或换个名称。")
             if action == "save":
                 self.archive(db, scope, original or name, name, body)

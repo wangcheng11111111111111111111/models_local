@@ -61,10 +61,13 @@ def validate_host(host):
     if not isinstance(host, str) or not host or len(host) > 253:
         raise ValueError("host 必须是本机 IPv4 地址或合法主机名")
     try:
-        ipaddress.IPv4Address(host)
-        return host
+        address = ipaddress.IPv4Address(host)
     except ipaddress.AddressValueError:
-        pass
+        address = None
+    if address is not None:
+        if address.is_unspecified:
+            raise ValueError("host 不能使用 0.0.0.0，请填写具体的本机 IP 地址或主机名")
+        return host
     # 全由数字和句点组成的非法地址不能退化成 DNS 主机名。
     if all(char.isdigit() or char == "." for char in host):
         raise ValueError("host 必须是有效的 IPv4 地址")
