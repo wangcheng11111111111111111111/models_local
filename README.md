@@ -2,9 +2,10 @@
 
 ## 本地 PDF 知识库
 
-源码环境安装 `python -m pip install -r backend/requirements-knowledge.txt`，运行
+本地 PDF 知识库需要 CPython 3.12 或更高版本。它使用独立于聊天推理的依赖集；在源码环境中执行
+`python -m pip install -r backend/requirements-knowledge.txt` 安装。运行
 `python backend/main.py --check-knowledge` 可在临时目录验证导入、持久化及检索。
-源码从 `backend/models/Embedding/` 加载中文 BGE 模型，从 `backend/models/LLM/` 加载聊天模型。发布版的向量模型位于 `models-embedding/`。
+源码从 `backend/models/Embedding/` 加载中文 BGE 模型，从 `backend/models/LLM/` 加载聊天模型。发布版分别位于 `models/embedding/` 和 `models/LLM/`。
 
 点击右上角书本图标，新建或选择知识库，上传带文字层的 PDF。单份上限为 20 MB、500 页及 5000 个片段。
 可按文件名搜索、预览、重命名、替换或删除文档。新文档保留 PDF 原件，旧文档可查看提取的片段。刷新后重新选择知识库。
@@ -75,31 +76,32 @@ npm run dev
 
 ## Windows 便携打包
 
-在已配置好 Python 环境、npm 和 CUDA Toolkit 的 Windows 构建机上执行：
+在已安装当前运行依赖、npm 和 CUDA Toolkit 的 Windows 构建机上，从项目根目录执行：
 
 ```powershell
-.\pack-windows.ps1
+python tools\build_portable.py
 ```
 
-脚本会用 Vite 构建前端、用 Nuitka `--standalone` 将后端编译为原生 `LocalChat.exe`，并在 `release\LocalChat-Windows-x64` 生成完整便携目录。默认使用 `models_cu132` 环境和 CUDA 13.2；路径不同时可通过 `-PythonEnv`、`-CudaBin` 指定：
+脚本会构建当前前端，用 Nuitka `--standalone` 将当前后端编译为原生 `app\LocalChat.exe`，并准备经过 SHA-256 校验的嵌入式 CPython 3.12 运行时、依赖和 CUDA 运行库。随后复制 `frontend/dist`、向量模型、`config.json` 和配置指定的 GGUF 模型到 `release\LocalChat-Portable-x64`。CUDA 工具包不在默认位置时可用 `--cuda-bin` 指定：
 
 ```powershell
-.\pack-windows.ps1 -PythonEnv "D:\envs\models" -CudaBin "C:\CUDA\v13.2\bin\x64"
+python tools\build_portable.py --cuda-bin "C:\CUDA\v13.2\bin\x64"
 ```
 
-生成目录把编译程序、静态前端、可写数据和模型分开存放：
+发布目录结构：
 
 ```text
-release\LocalChat-Windows-x64\
-├─ app\           Nuitka 编译后的 LocalChat.exe 和运行库
-├─ frontend\dist  Vite 构建后的静态前端
-├─ data\          SQLite_store 和 knowledge
-├─ models\        GGUF 模型
-├─ models-embedding\   中文 BGE 模型和分词器（CUDA 运行库随 app 分发）
-└─ start-chat.cmd
+release\LocalChat-Portable-x64\
+├─ app\               Nuitka 编译后的原生后端，入口为 LocalChat.exe
+├─ frontend\dist\     当前前端构建产物
+├─ runtime\           嵌入式 Python、第三方依赖和 CUDA 运行库
+├─ data\              config.json、SQLite_store 和 knowledge
+├─ models\LLM\        当前配置的 GGUF 模型
+├─ models\embedding\  中文 BGE 模型和分词器
+└─ Start-LocalChat.cmd
 ```
 
-`app\` 中不会附带后端 `.py` 源文件。目标电脑不需要安装 Python、Node.js、Visual Studio 或 CUDA Toolkit，但 NVIDIA 版本仍需要兼容 CUDA 13 的显卡和驱动。打包不会复制当前用户的会话或提示词；首次运行会在 `data\` 中创建 `SQLite_store/memory.db`。
+`app\` 不包含项目后端的 `.py` 源文件。目标电脑不需要安装 Python、Node.js、Visual Studio 或 CUDA Toolkit，但需要兼容 CUDA 13 的 NVIDIA 显卡和驱动。打包不会复制当前用户的会话、提示词或知识库；首次运行会在 `data\` 中创建 `SQLite_store/memory.db`。构建结束前会用编译后的 EXE 和受限的 `PATH` 执行一次 `--check-knowledge` 离线自检，失败或发现后端源文件时不会替换已有发布目录。
 
 可通过环境变量覆盖运行时配置：
 

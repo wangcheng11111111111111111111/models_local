@@ -13,9 +13,9 @@ APP_ROOT = (Path(os.environ["LOCAL_CHAT_ROOT"]).resolve()
 PACKAGED = "LOCAL_CHAT_ROOT" in os.environ
 APP_DATA_DIR = APP_ROOT / "data"
 
-DEFAULT_MODEL_DIR = APP_ROOT / "models" if PACKAGED else BACKEND / "models" / "LLM"
+DEFAULT_MODEL_DIR = APP_ROOT / "models" / "LLM" if PACKAGED else BACKEND / "models" / "LLM"
 MODEL_DIR = DEFAULT_MODEL_DIR
-EMBEDDING_DIR = APP_ROOT / "models-embedding" if PACKAGED else BACKEND / "models" / "Embedding"
+EMBEDDING_DIR = APP_ROOT / "models" / "embedding" if PACKAGED else BACKEND / "models" / "Embedding"
 MODEL_ENV_OVERRIDE = os.environ.get("LOCAL_CHAT_MODEL_PATH")
 MODEL_PATH = Path(MODEL_ENV_OVERRIDE) if MODEL_ENV_OVERRIDE else None
 DATA_DIR = Path(os.environ.get(

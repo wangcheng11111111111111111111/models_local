@@ -1,5 +1,12 @@
-qdrant-client==1.21.0
-urllib3==2.8.1
+# 本地 PDF 知识库的运行依赖，不包含 llama-cpp-python。
+# 需要 CPython 3.12 或更高版本；以下版本已在 CPython 3.12 x64 上验证。
+
+# 应用代码直接导入的依赖
+numpy==2.5.5
 onnxruntime==1.32.0
-tokenizers==0.22.2
 pypdf==7.4.2
+qdrant-client==1.21.0
+tokenizers==0.22.2
+
+# qdrant-client 的传递依赖；显式锁定，避免不同时间安装出不同版本
+urllib3==2.8.1
