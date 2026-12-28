@@ -37,7 +37,7 @@ $wheel = 'D:\projects\models_local\backend\wheels\llama_cpp_python-0.3.38-py3-no
 
 ### 1.2 安装到目标环境
 
-以下命令用 **CMD**。若当前推理已经正常，直接跳到第 6 节。要替换已安装的库时，先退出占用 DLL 的 `main.py`、`server.py` 或交互式 Python 进程。先核对解释器，避免改错环境。
+以下命令用 **CMD**。若当前推理已经正常，直接跳到第 6 节。要替换已安装的库时，先退出占用 DLL 的 `main.py`、`../config/server.py` 或交互式 Python 进程。先核对解释器，避免改错环境。
 
 ```cmd
 call D:\software\Miniconda\Scripts\activate.bat models_cu132
@@ -364,7 +364,7 @@ echo %ERRORLEVEL%
 检查启动日志中是否识别目标设备、有实际层卸载、成功创建上下文，并确认输出了非空回复，进程返回 `0`。测试使用较小的 `n_ctx=2048`。随后运行项目的正常配置，确认同样可以连续回答。
 
 ```cmd
-python main.py
+python config/server.py
 ```
 
 输入一条短消息，收到回复后再追问一次，输入 `/exit` 结束。项目当前使用 `n_ctx=32768`（由 `../config/config.py` 的 `CONTEXT_SIZE` 设置，K/V 缓存为 Q8_0）、`n_batch=512`、`n_ubatch=128`、`n_gpu_layers=-1`、`flash_attn=True`。这些是运行参数，通常调整后只需重启进程。若小上下文成功而常规配置显存不足，先用 `nvidia-smi` 检查其他模型进程、上下文与批量大小。

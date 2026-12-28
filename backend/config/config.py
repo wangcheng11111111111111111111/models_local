@@ -13,15 +13,18 @@ APP_ROOT = (Path(os.environ["LOCAL_CHAT_ROOT"]).resolve()
 PACKAGED = "LOCAL_CHAT_ROOT" in os.environ
 APP_DATA_DIR = APP_ROOT / "data"
 
-DEFAULT_MODEL_DIR = APP_ROOT / "models" if PACKAGED else BACKEND / "models"
+DEFAULT_MODEL_DIR = APP_ROOT / "models" if PACKAGED else BACKEND / "models" / "LLM"
 MODEL_DIR = DEFAULT_MODEL_DIR
+EMBEDDING_DIR = APP_ROOT / "models-embedding" if PACKAGED else BACKEND / "models" / "Embedding"
 MODEL_ENV_OVERRIDE = os.environ.get("LOCAL_CHAT_MODEL_PATH")
 MODEL_PATH = Path(MODEL_ENV_OVERRIDE) if MODEL_ENV_OVERRIDE else None
 DATA_DIR = Path(os.environ.get(
     "LOCAL_CHAT_DATA_DIR",
-    str(APP_ROOT / "data" if PACKAGED else BACKEND / "memory")
+    str(APP_ROOT / "data" if PACKAGED else BACKEND / "memory_knowledge_store")
 ))
-SESSION_PATH = DATA_DIR / "session.json"
+LEGACY_SESSION_PATH = DATA_DIR / "session.json"
+SQLITE_DIR = DATA_DIR / "SQLite_store"
+KNOWLEDGE_DIR = DATA_DIR / "knowledge"
 DIST = APP_ROOT / "frontend/dist"
 
 CONFIG_FIELDS = (
@@ -160,6 +163,16 @@ def load_runtime_config():
     return normalize_runtime_config(json.loads(CONFIG_PATH.read_text("utf-8-sig")))
 
 
+# 由下方 apply_runtime_config 在模块加载及保存配置时赋值。
+HOST: str
+PORT: int
+FRONTEND_PORT: int
+ALLOWED_HOSTS: set[str]
+CONTEXT_SIZE: int
+SUMMARY_TOKENS: int
+MEMORY_TOKENS: int
+
+
 def apply_runtime_config(values):
     global CONTEXT_SIZE, SUMMARY_TOKENS, MEMORY_TOKENS, RUNTIME_CONFIG, MODEL_PATH
     global HOST, PORT, FRONTEND_PORT, ALLOWED_HOSTS
@@ -201,9 +214,6 @@ def env_flag(name, default=False):
 
 # 是否由后端提供 frontend/dist 页面。关掉后只提供 /api，并自动拉起 Vite 开发服务器
 SERVE_FRONTEND = env_flag("LOCAL_CHAT_SERVE_FRONTEND")
-SYSTEM_PROMPT_PATH = DATA_DIR / "system_prompt.txt"
-def load_system_prompt(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.touch(exist_ok=True)
-    return path.read_text(encoding="utf-8-sig").strip()
-SYSTEM_PROMPT = load_system_prompt(SYSTEM_PROMPT_PATH)
+LEGACY_PROMPTS = [DATA_DIR / "system_prompt.txt"]
+if not PACKAGED and "LOCAL_CHAT_DATA_DIR" not in os.environ:
+    LEGACY_PROMPTS.append(CONFIG_DIR / "system_prompt.txt")

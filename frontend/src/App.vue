@@ -1,11 +1,15 @@
 <script setup>
 import { ref, computed, nextTick, onMounted } from 'vue'
+import Knowledge from './Knowledge.vue'
+const knowledgeId=ref('')
+const library=ref()
+const panel=ref('对话')
 import MarkdownIt from 'markdown-it'
 import Welcome from './Welcome.vue'
 import {
   PhSidebarSimple, PhPlus, PhMagnifyingGlass, PhChatCircle, PhGearSix, PhMoon,
   PhSun, PhArrowUp, PhStop, PhSlidersHorizontal, PhTrash, PhX, PhCopy, PhCheck,
-  PhCaretDown, PhCpu, PhLockSimple,
+  PhCaretDown, PhCpu, PhLockSimple, PhBooks,
   PhClockCounterClockwise, PhArrowClockwise, PhUploadSimple
 } from '@phosphor-icons/vue'
 
@@ -91,7 +95,7 @@ const promptTooLarge=computed(()=>promptBytes.value>262144)
 const promptHint=computed(()=>promptStatus.value || `${promptBytes.value.toLocaleString()} / 262,144 字节`)
 const serverConfig=ref({
   host:'',port:19357,frontend_port:5173,
-  context_size:32768,summary_tokens:768,memory_tokens:2048,model:''
+  context_size:32768,summary_tokens:768,memory_tokens:4096,model:''
 })
 const configRevision=ref('')
 const configActiveContext=ref(32768)
@@ -217,7 +221,7 @@ async function savePrompt(){
     if(response.status===409 && data.code==='prompt_conflict'){
       promptConflict.value=true
       promptDirty.value=true
-      promptStatus.value=data.error || '文件已被修改，请重新加载。'
+      promptStatus.value=data.error || '提示词已被修改，请重新加载。'
       return false
     }
     if(!response.ok) throw Error(data.error || '保存失败，请检查后端服务。')
@@ -485,8 +489,9 @@ async function switchModel(){
 }
 async function finishSettings(){
   if(promptSaving.value || configSaving.value || modelSwitching.value || modelUploading.value) return
-  if(!await savePrompt()) return
+  if(!await savePrompt()) {panel.value='对话';return}
   if(await saveConfig()) settings.value.close()
+  else panel.value='高级'
 }
 function closeSettings(){
   settings.value.close()
@@ -494,7 +499,72 @@ function closeSettings(){
 function onSettingsClose(){
   save()
 }
+const noteScope=ref(''), noteName=ref(''), noteBody=ref('')
+const learning=ref(false), autoNotes=ref({})
+const notes=ref([]), notesBusy=ref(false), notesError=ref('')
+const noteQuery=ref(''), originalNote=ref('')
+const rules=ref({days:[30,90,180],threshold:0.50}), extraTopics=ref('')
+const versionName=ref(''), versions=ref([]), rulesStatus=ref('')
+function showRules(data){
+  rules.value=data
+  extraTopics.value=data.topics.join('、')
+}
+function useVersion(item){
+  editNote(versionName.value,item.body)
+  versionName.value=''
+}
+const matchingNotes=computed(()=>notes.value.filter(row=>row.join(' ').toLowerCase().includes(noteQuery.value.trim().toLowerCase())))
+function editNote(name='',body=''){
+  versionName.value=""
+  originalNote.value=noteName.value=name
+  noteBody.value=body
+  notesError.value=''
+}
+async function manageNotes(action='list',name=noteName.value.trim()){
+  if(notesBusy.value) return
+  if(action==='delete'&&!window.confirm('永久删除记忆“'+name+'”及全部历史版本？聊天原文会保留。')) return
+  if(action==='versions'&&versionName.value===name){versionName.value='';return}
+  rulesStatus.value=''
+  versionName.value=''
+  notesBusy.value=true
+  notesError.value=''
+  if(action==='list') notes.value=[]
+  try {
+    const response=await fetch('/api/notes',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action,scope:noteScope.value,name,original:originalNote.value,body:noteBody.value.trim(),enabled:!learning.value,
+        rules:action==='rules'?{...rules.value,topics:extraTopics.value.split(/[、,，\s]+/).filter(Boolean)}:undefined})
+    })
+    if(!response.ok){
+      notesError.value=(await response.json()).error
+      return
+    }
+    const data=await response.json()
+    if(action==='versions'){
+      versionName.value=name
+      versions.value=data.versions
+      return
+    }
+    if(action==='rules'){
+      showRules(data.rules)
+      rulesStatus.value='已保存'
+      return
+    }
+    if(action==='list' && !noteScope.value) showRules(data.rules)
+    notes.value=data.rows
+    learning.value=data.enabled
+    autoNotes.value=data.automatic
+    if(action==='save'||(action==='delete'&&name===originalNote.value)) editNote()
+    if(action==='save') noteQuery.value=''
+  }catch{
+    notesError.value='记忆库读写失败，请检查本地服务和会话是否存在。'
+  }finally{notesBusy.value=false}
+}
 async function openSettings(){
+  noteScope.value=current.value?.id || ''
+  editNote()
+  noteQuery.value=''
+  manageNotes()
   settings.value.showModal()
   await Promise.all([loadPrompt(),loadSettings()])
 }
@@ -565,6 +635,7 @@ async function send(retry=false){
   }
   const chat=current.value
   chats.value=[chat,...chats.value.filter(c=>c.id!==chat.id)]
+  const knowledge=knowledgeId.value
   const list=chat.messages
   if(retry) list.pop()
   else {
@@ -586,7 +657,7 @@ async function send(retry=false){
       {...answer,error:'生成中断，可重新生成。'}]})
     const res=await fetch('/api/chat',{
       method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,
-      body:JSON.stringify({id:chat.id,messages,memory:chat.memory,temperature:prefs.value.temperature,limit:prefs.value.limit})
+      body:JSON.stringify({id:chat.id,knowledge,messages,memory:chat.memory,temperature:prefs.value.temperature,limit:prefs.value.limit})
     })
     if(!res.ok) throw Error(({409:'模型正在生成，请稍后重试。',413:'消息过长，请缩短后重试。'})[res.status] || '请求失败，请检查本地服务。')
     const reader=res.body.pipeThrough(new TextDecoderStream()).getReader()
@@ -601,6 +672,7 @@ async function send(retry=false){
         const event=JSON.parse(line)
         if(event.error) throw Error(event.error)
         if(event.status) phase.value=event.status
+        if(event.sources) answer.sources=event.sources
         if(event.memory){
           chat.memory=event.memory
           answer.context={used:event.used,compressed:event.memory.count||0,limit:event.limit}
@@ -646,6 +718,7 @@ async function send(retry=false){
       </template>
     </div>
     <button class="new" title="新建对话" @click="selectChat()"><PhPlus weight="bold"/><span class="side-label">新建对话</span></button>
+    <button class="library-link" title="知识库 · 上传 PDF" @click="library.open()"><PhBooks/><span class="side-label">知识库 · 上传 PDF</span></button>
     <button v-if="!sidebar && !mobile.matches" class="rail-action" title="查看历史对话" @click="setSidebar(true)">
       <PhClockCounterClockwise/>
     </button>
@@ -668,11 +741,12 @@ async function send(retry=false){
       <button v-if="!sidebar" title="展开侧栏" @click="setSidebar(true)"><PhSidebarSimple/></button>
       <button class="model" @click.stop="info=!info;status()">{{model?.name.split('-Q4')[0] || '本地模型'}} <PhCaretDown/></button>
       <span class="status" :class="{online:model}">{{model?'本地运行':'未连接'}}</span>
+      <Knowledge ref="library" v-model="knowledgeId"/>
       <button class="theme" title="切换明暗主题" @click="prefs.dark=!prefs.dark;save()"><PhSun v-if="prefs.dark"/><PhMoon v-else/></button>
       <section v-if="info" class="info" @click.stop>
         <strong><PhCpu/>{{model?.name || '服务未连接'}}</strong>
         <p v-if="model">上下文 {{model.context.toLocaleString()}} tokens · 结构化记忆</p>
-        <p v-else>请启动 backend/server.py</p>
+        <p v-else>请启动 backend/main.py</p>
         <small v-if="model?.session"><PhLockSimple/>对话保存在本机 {{model.session}}</small>
       </section>
     </header>
@@ -689,6 +763,12 @@ async function send(retry=false){
             <div v-if="m.content" class="prose" v-html="md.render(m.content)"></div>
             <small v-else-if="!m.error">{{phase || '正在生成…'}}</small>
             <p class="error" v-if="m.error">{{m.error}}</p>
+            <details v-if="m.sources?.length" class="kb-sources">
+              <summary>检索片段 · {{m.sources.length}}</summary>
+              <p v-for="(source,n) in m.sources" :key="n">
+                <b>{{source.name}} · 第 {{source.page}} 页</b><br>{{source.body}}
+              </p>
+            </details>
             <div class="actions">
               <button v-if="m.content" title="复制回复" @click="copy(m)"><PhCheck v-if="copied===m"/><PhCopy v-else/></button>
               <button v-if="!active && i===current.messages.length-1" title="重新生成" @click="send(true)"><PhArrowClockwise/></button>
@@ -715,6 +795,11 @@ async function send(retry=false){
   </main>
   <dialog ref="settings" class="settings-dialog" @close="onSettingsClose">
     <strong>设置<button title="关闭" @click="closeSettings"><PhX/></button></strong>
+    <div class="setting-tabs">
+      <button v-for="tab in ['对话','记忆','模型','高级']" :key="tab" :aria-pressed="tab===panel" @click="panel=tab">{{tab}}</button>
+    </div>
+    <div class="setting-content">
+    <section v-show="panel==='对话'">
     <section class="prompt-field">
       <div class="section-heading"><span>系统提示词</span><small>{{promptHint}}</small></div>
       <textarea v-model="systemPrompt" spellcheck="false"
@@ -727,8 +812,78 @@ async function send(retry=false){
         </button>
       </div>
     </section>
+    <div class="generation">
+      <label>温度 <output>{{prefs.temperature}}</output><input type="range" min="0" max="2" step="0.1" v-model.number="prefs.temperature"></label>
+      <label>最大输出 <output>{{prefs.limit}} tokens</output><input type="range" min="128" max="4096" step="128" v-model.number="prefs.limit"></label>
+    </div>
+    <button class="reset-generation" @click="resetSettings">恢复默认参数</button>
+    <button class="library-link" @click="library.open()"><PhBooks/>知识库 · 上传 PDF</button>
+    </section>
+    <section v-show="panel==='记忆'" class="prompt-field notes">
+      <div class="section-heading"><span>记忆管理</span>
+        <select v-model="noteScope" :disabled="notesBusy" @change="editNote();noteQuery='';manageNotes()">
+          <option v-if="current" :value="current.id">工作记忆 · 当前会话</option>
+          <option value="">长期记忆 · 所有会话</option>
+        </select>
+      </div>
+      <div class="section-actions" v-if="!noteScope">
+        <button :disabled="notesBusy" @click="manageNotes('list')">刷新</button>
+        <button :disabled="notesBusy" :aria-pressed="learning" @click="manageNotes('configure')">
+          自动学习与调用 · {{learning?'已开启':'已关闭'}}
+        </button>
+      </div>
+      <small>{{noteScope?'随当前会话删除。':'跨会话共享，请勿保存敏感信息。'}}</small>
+      <details v-if="!noteScope" class="memory-rules" @input="rulesStatus=''">
+        <summary>学习类别、保留时间和召回阈值</summary>
+        <label>额外学习类别
+          <input v-model="extraTopics" placeholder="如 饮食偏好、运动习惯" :disabled="notesBusy">
+        </label>
+        <small>在内置 13 类之外添加，逗号分隔，最多 20 个。移除类别不会删除已有记忆。</small>
+        <div class="durations">
+          <label v-for="(band,i) in ['70–79 分','80–89 分','90–100 分']" :key="band">{{band}} · 天
+            <input v-model.number="rules.days[i]" type="number" min="1" max="3650" :disabled="notesBusy">
+          </label>
+        </div>
+        <small>仅影响新学习或再次确认的自动记忆。手动记忆不过期。</small>
+        <label>长期记忆相关性阈值 <output>{{rules.threshold.toFixed(2)}}</output>
+          <input type="range" min="0" max="1" step="0.01" v-model.number="rules.threshold" :disabled="notesBusy">
+        </label>
+        <small>越高越严格。称呼、回答语言、回答风格、计量单位始终优先，仍受总预算限制。</small>
+        <div class="section-actions"><small>{{rulesStatus}}</small><button :disabled="notesBusy" @click="manageNotes('rules')">保存规则</button></div>
+      </details>
+      <input type="search" v-model="noteQuery" placeholder="搜索记忆名称或内容" aria-label="搜索记忆">
+      <small v-if="!matchingNotes.length&&!notesBusy">{{noteQuery?'没有匹配的记忆':'暂无记忆'}}</small>
+      <div style="max-height:22vh;overflow:auto">
+      <template v-for="[name,body] in matchingNotes" :key="name">
+      <div class="note-row" :class="{selected:originalNote===name}">
+        <button :disabled="notesBusy" @click="editNote(name,body)"><b>{{name}}</b> {{body}}
+          <small v-if="Object.hasOwn(autoNotes,name)">自动 · {{autoNotes[name].score}} 分 · {{new Date(autoNotes[name].expires*1000).toLocaleDateString()}} 到期</small>
+        </button>
+        <button :disabled="notesBusy" @click="editNote(name,body)">编辑</button>
+        <button :disabled="notesBusy" :aria-expanded="versionName===name" @click="manageNotes('versions',name)">历史</button>
+        <button :disabled="notesBusy" @click="manageNotes('delete',name)">删除</button>
+      </div>
+      <div v-if="versionName===name" class="versions">
+        <small v-if="!versions.length">暂无历史版本</small>
+        <small v-else>选择旧内容后，点击下方「保存修改」恢复为手动记忆。</small>
+        <div v-for="(item,i) in versions" :key="i" class="note-row">
+          <span><small>{{new Date(item.saved*1000).toLocaleString()}} · {{item.automatic?'自动':'手动'}} · {{item.old_name}}</small>{{item.body}}</span>
+          <button :disabled="notesBusy" @click="useVersion(item)">使用此版</button>
+        </div>
+      </div>
+      </template>
+      </div>
+      <input v-model="noteName" maxlength="48" placeholder="名称，如回答语言" :disabled="notesBusy">
+      <textarea v-model="noteBody" maxlength="400" placeholder="输入记忆内容，或点击已有条目编辑" :disabled="notesBusy"></textarea>
+      <div class="section-actions">
+        <small v-if="notesError" aria-live="polite">{{notesError}}</small>
+        <button v-if="originalNote" :disabled="notesBusy" @click="editNote()">取消编辑</button>
+        <button :disabled="notesBusy||!noteName.trim()||!noteBody.trim()" @click="manageNotes('save')">{{originalNote?'保存修改':'新增记忆'}}</button>
+      </div>
+    </section>
+    <section v-show="panel==='高级'">
     <div class="config-title">
-      <span>服务、模型与记忆配置</span>
+      <span>本地服务</span>
       <small>{{configStatus || `当前 ${configActiveNetwork.host}:${configActiveNetwork.port} · ${configActiveContext.toLocaleString()} tokens`}}</small>
     </div>
     <div class="network-grid">
@@ -745,7 +900,8 @@ async function send(retry=false){
           @input="markConfigDirty" :disabled="configSaving||modelUploading">
       </label>
     </div>
-    <div class="model-picker">
+    </section>
+    <div v-show="panel==='模型'" class="model-picker">
       <span>运行模型 <small>{{modelStatus || (configDirty?'请先保存服务配置':modelAvailable?`当前 ${activeModel}`:'当前模型不可用，请重启程序')}}</small></span>
       <div>
         <select v-model="selectedModel" :disabled="modelSwitching||modelUploading||configSaving||configDirty">
@@ -763,7 +919,7 @@ async function send(retry=false){
           <PhUploadSimple/>{{modelUploading?'正在上传…':'上传模型'}}
           <input type="file" multiple :accept="uploadAccept" :disabled="uploadDisabled" @change="uploadModel">
         </label>
-        <small>仅支持并只能运行 GGUF 格式，不支持 .safetensors、.bin 等其他格式；分片 GGUF 请一次选择全部分片。</small>
+        <small>仅支持 GGUF。分片模型请一次选中所有分片。</small>
       </div>
       <div v-if="modelUploading" class="upload-progress">
         <progress max="100" :value="uploadProgress"></progress>
@@ -773,6 +929,7 @@ async function send(retry=false){
         </button>
       </div>
     </div>
+    <section v-show="panel==='高级'">
     <label>上下文窗口 <output>{{serverConfig.context_size.toLocaleString()}} tokens</output>
       <input type="range" min="1024" max="131072" step="1024"
         v-model.number="serverConfig.context_size" @input="markConfigDirty" :disabled="configSaving||modelUploading">
@@ -792,11 +949,7 @@ async function send(retry=false){
         {{configSaving ? '正在保存…' : '保存服务配置'}}
       </button>
     </div>
-    <div class="config-title"><span>生成参数</span></div>
-    <label>温度 <output>{{prefs.temperature}}</output><input type="range" min="0" max="2" step="0.1" v-model.number="prefs.temperature"></label>
-    <label>最大输出长度 <output>{{prefs.limit}} tokens</output><input type="range" min="128" max="4096" step="128" v-model.number="prefs.limit"></label>
-    <div class="section-actions">
-      <button @click="resetSettings">恢复生成默认</button>
+    </section>
     </div>
     <div class="tools dialog-tools">
       <button class="new" @click="finishSettings" :disabled="promptSaving || configSaving || modelUploading">完成</button>

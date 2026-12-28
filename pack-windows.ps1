@@ -15,11 +15,14 @@ if (-not $Output) {
 
 $pythonExe = Join-Path $PythonEnv "python.exe"
 $configSource = Join-Path $projectRoot "backend\config\config.json"
-$modelDirectory = Join-Path $projectRoot "backend\models"
+$modelDirectory = Join-Path $projectRoot "backend\models\LLM"
+$embeddingDirectory = Join-Path $projectRoot "backend\models\Embedding"
 $frontendDist = Join-Path $projectRoot "frontend\dist"
 $nuitkaRoot = Join-Path $projectRoot "build\nuitka"
-$nuitkaDist = Join-Path $nuitkaRoot "server.dist"
-foreach ($required in @($pythonExe, $configSource)) {
+$nuitkaDist = Join-Path $nuitkaRoot "main.dist"
+foreach ($required in @($pythonExe, $configSource,
+        (Join-Path $embeddingDirectory "model_quantized.onnx"),
+        (Join-Path $embeddingDirectory "tokenizer.json"))) {
     if (-not (Test-Path -LiteralPath $required)) {
         throw "缺少打包源文件：$required"
     }
@@ -81,11 +84,14 @@ if (-not $SkipBackendBuild) {
         --include-package-data=llama_cpp `
         $llamaDataArg `
         --include-package=numpy `
+        --include-distribution-metadata=qdrant-client `
+        --include-package-data=onnxruntime `
+        --include-package-data=certifi `
         --include-package=jinja2 `
         --include-package=markupsafe `
         --include-package=diskcache `
         --include-package=typing_extensions `
-        (Join-Path $projectRoot "backend\server.py")
+        (Join-Path $projectRoot "backend\main.py")
     if ($LASTEXITCODE -ne 0) {
         throw "后端 Nuitka 编译失败"
     }
@@ -99,18 +105,17 @@ $staging = Join-Path $releaseRoot (".building-" + [guid]::NewGuid().ToString("N"
 New-Item -ItemType Directory -Path $staging -Force | Out-Null
 
 try {
-    $runtime = Join-Path $staging "runtime"
     $app = Join-Path $staging "app"
     $data = Join-Path $staging "data"
     $models = Join-Path $staging "models"
     $frontend = Join-Path $staging "frontend"
-    $cudaDir = Join-Path $runtime "cuda"
-    foreach ($dir in @($runtime, $app, $data, $models, $frontend, $cudaDir)) {
+    foreach ($dir in @($app, $data, $models, $frontend)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
 
     Copy-Item -Path (Join-Path $nuitkaDist "*") -Destination $app -Recurse -Force
     Copy-Item -LiteralPath $frontendDist -Destination $frontend -Recurse -Force
+    Copy-Item -LiteralPath $embeddingDirectory -Destination (Join-Path $staging "models-embedding") -Recurse
     foreach ($modelFile in (Get-ChildItem -LiteralPath $modelDirectory -File |
                             Where-Object { $_.Extension -ieq ".gguf" })) {
         Copy-Item -LiteralPath $modelFile.FullName -Destination $models -Force
@@ -119,7 +124,7 @@ try {
         -Destination (Join-Path $data "config.json") -Force
     foreach ($dll in $cudaDlls) {
         Copy-Item -LiteralPath (Join-Path $CudaBin $dll) `
-            -Destination (Join-Path $cudaDir $dll) -Force
+            -Destination (Join-Path $app $dll) -Force
     }
     Copy-Item -LiteralPath (Join-Path $projectRoot "packaging\start-chat.cmd") `
         -Destination (Join-Path $staging "start-chat.cmd") -Force
@@ -130,6 +135,19 @@ try {
         throw "编译产物中仍包含 Python 源文件：$($sourceFiles[0].FullName)"
     }
 
+    $check = [System.Diagnostics.ProcessStartInfo]::new()
+    $check.FileName = Join-Path $app "LocalChat.exe"
+    $check.Arguments = "--check-knowledge"
+    $check.WorkingDirectory = $staging
+    $check.UseShellExecute = $false
+    $check.CreateNoWindow = $true
+    $check.EnvironmentVariables["LOCAL_CHAT_ROOT"] = $staging
+    $check.EnvironmentVariables["PATH"] = "$app;$env:SystemRoot\System32;$env:SystemRoot"
+    $check.EnvironmentVariables["HF_HUB_OFFLINE"] = "1"
+    $process = [System.Diagnostics.Process]::Start($check)
+    if (-not $process.WaitForExit(120000) -or $process.ExitCode -ne 0) {
+        throw "知识库离线自检失败，停止发布"
+    }
     $resolvedOutput = [System.IO.Path]::GetFullPath($Output)
     $resolvedRelease = [System.IO.Path]::GetFullPath($releaseRoot)
     if (Test-Path -LiteralPath $resolvedOutput) {

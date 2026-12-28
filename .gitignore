@@ -5,3 +5,13 @@ build/
 __pycache__/
 *.gguf
 .idea/
+/backend/memory/memory.db*
+/backend/memory_knowledge_store/memory.db*
+/backend/memory_knowledge_store/knowledge/
+/backend/memory_knowledge_store/SQLite_store/
+/backend/memory_knowledge_store/Qdrant_local_store/
+/data/SQLite_store/
+/data/Qdrant_local_store/
+/data/memory.db*
+/backend/memory/knowledge/
+/data/knowledge/
