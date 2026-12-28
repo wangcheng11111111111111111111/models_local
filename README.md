@@ -6,9 +6,9 @@
 
 放到"backend\models\Qwen3.5-9B-Q4_K_M.gguf"
 
-2、可以编写你想要的系统提示词到：\backend\memory\system_prompt.txt,
+2、可以编写你想要的系统提示词到：`backend/memory/system_prompt.txt`。该目录和文件会在首次启动时自动创建；程序只读取这个文件里的内容，不在代码中保存或覆盖默认提示词。文件为空时系统提示词也就是空字符串。
 
-还有backend\memory\session.json。如果有什么问题去问ai，可能需要加上[],还有不想搞太复杂的记忆存储。
+网页会话保存在 `backend/memory/session.json`，后端启动时也会自动创建缺失的目录和文件。
 
 3、如果模型运行加载不成功可以参考"backend\wheels\llama-cpp-python CUDA 13.2 源码编译.md"，需要重新编译本机对应的环境，我没有找到我对应的llama_cpp_python这个是我重新编译出来的。（文档里有我本机相关的编译配置）
 

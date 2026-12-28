@@ -20,4 +20,8 @@ HOST = "127.0.0.1"
 PORT = 19357
 ALLOWED_HOSTS = {f"{HOST}:{PORT}", f"localhost:{PORT}"}
 SYSTEM_PROMPT_PATH = BACKEND / "memory/system_prompt.txt"
-SYSTEM_PROMPT = SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip()
+def load_system_prompt(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch(exist_ok=True)
+    return path.read_text(encoding="utf-8-sig").strip()
+SYSTEM_PROMPT = load_system_prompt(SYSTEM_PROMPT_PATH)
