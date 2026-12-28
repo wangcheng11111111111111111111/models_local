@@ -3,7 +3,4 @@ frontend/dist/
 __pycache__/
 *.gguf
 .idea/
-backend/**/session.json
-backend/**/session.json.tmp
-backend/**/system_prompt.text
 
